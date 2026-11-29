@@ -15,7 +15,7 @@ from pathlib import Path
 
 import yaml
 
-from splat_math import ALPHA_CUTOFF, TILE
+from shared.splat_math import ALPHA_CUTOFF, TILE
 
 DEFAULT_RESOLUTION = 256
 DEFAULT_SPLATS = 100_000
@@ -141,7 +141,7 @@ class TrainingConfig:
         return f"TrainingConfig({self.values!r})"
 
     @classmethod
-    def load(cls, path: Path) -> "TrainingConfig":
+    def load(cls, path: Path) -> TrainingConfig:
         config_path = path.expanduser().resolve()
         supplied = yaml.safe_load(config_path.read_text()) or {}
         config = cls(cls._merge(cls.DEFAULTS, supplied or {}))
@@ -155,7 +155,9 @@ class TrainingConfig:
             if not resolved.is_absolute():
                 resolved = config_path.parent / resolved
             config.values["paths"][key] = resolved.resolve()
-        config.values["paths"]["output"] = config.values["paths"]["output"].with_suffix(".png")
+        config.values["paths"]["output"] = config.values["paths"]["output"].with_suffix(
+            ".png"
+        )
         config.validate()
         return config
 
@@ -218,18 +220,20 @@ class TrainingConfig:
                 raise ValueError(f"{name} must be an integer of at least 1.")
         if model["initial_splats"] > model["capacity"]:
             raise ValueError("model.initial_splats cannot exceed model.capacity.")
-        if (
-            model["tile_pair_capacity"] is not None
-            and (
-                not isinstance(model["tile_pair_capacity"], int)
-                or isinstance(model["tile_pair_capacity"], bool)
-                or model["tile_pair_capacity"] < 1
-            )
+        if model["tile_pair_capacity"] is not None and (
+            not isinstance(model["tile_pair_capacity"], int)
+            or isinstance(model["tile_pair_capacity"], bool)
+            or model["tile_pair_capacity"] < 1
         ):
-            raise ValueError("model.tile_pair_capacity must be a positive integer or null.")
+            raise ValueError(
+                "model.tile_pair_capacity must be a positive integer or null."
+            )
         if model["scene_radius"] is not None and model["scene_radius"] <= 0.0:
             raise ValueError("model.scene_radius must be positive or null.")
-        if not isinstance(densification["interval"], int) or densification["interval"] < 0:
+        if (
+            not isinstance(densification["interval"], int)
+            or densification["interval"] < 0
+        ):
             raise ValueError("densification.interval must be a non-negative integer.")
         if not 0.0 < densification["fraction"] <= 1.0:
             raise ValueError("densification.fraction must be in (0, 1].")
@@ -247,7 +251,9 @@ class TrainingConfig:
             not isinstance(reporting["eval_manifest"], str)
             or not reporting["eval_manifest"].strip()
         ):
-            raise ValueError("reporting.eval_manifest must be a non-empty string or null.")
+            raise ValueError(
+                "reporting.eval_manifest must be a non-empty string or null."
+            )
         held_out_ids = reporting["eval_view_ids"]
         if held_out_ids is not None:
             if not isinstance(held_out_ids, list) or not held_out_ids:
@@ -262,7 +268,9 @@ class TrainingConfig:
                     "reporting.eval_view_ids entries must be non-negative integers."
                 )
             if len(set(held_out_ids)) != len(held_out_ids):
-                raise ValueError("reporting.eval_view_ids must not repeat a frame index.")
+                raise ValueError(
+                    "reporting.eval_view_ids must not repeat a frame index."
+                )
             if reporting["eval_manifest"] is None:
                 raise ValueError(
                     "reporting.eval_view_ids indexes reporting.eval_manifest, which is null."
@@ -280,9 +288,20 @@ class TrainingConfig:
         if not isinstance(adc["enabled"], bool):
             raise ValueError("multiview_adc.enabled must be true or false.")
         for name in ("views", "late_prune_interval", "candidate_limit"):
-            if not isinstance(adc[name], int) or isinstance(adc[name], bool) or adc[name] < 1:
-                raise ValueError(f"multiview_adc.{name} must be an integer of at least 1.")
-        for name in ("loss_threshold", "densify_score_threshold", "prune_score_threshold", "opacity_cutoff"):
+            if (
+                not isinstance(adc[name], int)
+                or isinstance(adc[name], bool)
+                or adc[name] < 1
+            ):
+                raise ValueError(
+                    f"multiview_adc.{name} must be an integer of at least 1."
+                )
+        for name in (
+            "loss_threshold",
+            "densify_score_threshold",
+            "prune_score_threshold",
+            "opacity_cutoff",
+        ):
             if adc[name] < 0.0:
                 raise ValueError(f"multiview_adc.{name} must be non-negative.")
         if not isinstance(sparse["enabled"], bool):
@@ -293,13 +312,17 @@ class TrainingConfig:
             or isinstance(sample_count, bool)
             or not 1 <= sample_count <= TILE * TILE
         ):
-            raise ValueError(f"sparse.samples_per_tile must be an integer in [1, {TILE * TILE}].")
+            raise ValueError(
+                f"sparse.samples_per_tile must be an integer in [1, {TILE * TILE}]."
+            )
         if (
             not isinstance(adaptive["late_prune_growth_window"], int)
             or isinstance(adaptive["late_prune_growth_window"], bool)
             or adaptive["late_prune_growth_window"] < 1
         ):
-            raise ValueError("adaptive.late_prune_growth_window must be an integer of at least 1.")
+            raise ValueError(
+                "adaptive.late_prune_growth_window must be an integer of at least 1."
+            )
         if adaptive["late_prune_growth_percent"] < 0.0:
             raise ValueError("adaptive.late_prune_growth_percent must be non-negative.")
         if not isinstance(convergence["enabled"], bool):
@@ -310,19 +333,27 @@ class TrainingConfig:
                 or isinstance(convergence[name], bool)
                 or convergence[name] < 1
             ):
-                raise ValueError(f"convergence.{name} must be an integer of at least 1.")
+                raise ValueError(
+                    f"convergence.{name} must be an integer of at least 1."
+                )
         if convergence["min_delta"] < 0.0:
             raise ValueError("convergence.min_delta must be non-negative.")
         for name, value in rates.items():
             if name == "position_delay_steps":
                 if not isinstance(value, int) or isinstance(value, bool) or value < 0:
-                    raise ValueError("learning_rates.position_delay_steps must be a non-negative integer.")
+                    raise ValueError(
+                        "learning_rates.position_delay_steps must be a non-negative integer."
+                    )
             elif name == "position_delay_multiplier":
                 if not 0.0 < value <= 1.0:
-                    raise ValueError("learning_rates.position_delay_multiplier must be in (0, 1].")
+                    raise ValueError(
+                        "learning_rates.position_delay_multiplier must be in (0, 1]."
+                    )
             elif name == "feature_rest":
                 if value < 0.0:
-                    raise ValueError("learning_rates.feature_rest must be non-negative.")
+                    raise ValueError(
+                        "learning_rates.feature_rest must be non-negative."
+                    )
             elif value <= 0.0:
                 raise ValueError(f"learning_rates.{name} must be positive.")
 

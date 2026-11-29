@@ -16,26 +16,16 @@ meaningless. Assignment 2 proper -- the backward pass in `3dgs_trainer.py` -- do
 from __future__ import annotations
 
 import argparse
-from dataclasses import dataclass
 import importlib
+from dataclasses import dataclass
 from pathlib import Path
-import sys
 
 import numpy as np
-from PIL import Image
 import warp as wp
+from PIL import Image
 
-_here = Path(__file__).resolve().parent
-if str(_here) not in sys.path:
-    sys.path.insert(0, str(_here))
-# `shared/` sits beside this file in the assignment repo, and one level up in the course repo.
-for _candidate in (_here / "shared", _here.parent / "shared"):
-    if _candidate.is_dir():
-        if str(_candidate) not in sys.path:
-            sys.path.insert(0, str(_candidate))
-        break
+from shared.trainable_gaussian import TrainableGaussianSet
 
-from trainable_gaussian import TrainableGaussianSet
 _reference_renderer = importlib.import_module("3dgs_renderer_v1")
 Camera = _reference_renderer.Camera
 CpuRenderer = _reference_renderer.CpuRenderer
@@ -97,8 +87,13 @@ def render_targets(
     images = []
     for view in range(VIEWS):
         camera = Camera(
-            WIDTH, HEIGHT, FOCAL_LENGTH, FOCAL_LENGTH,
-            WIDTH / 2.0, HEIGHT / 2.0, cameras[view],
+            WIDTH,
+            HEIGHT,
+            FOCAL_LENGTH,
+            FOCAL_LENGTH,
+            WIDTH / 2.0,
+            HEIGHT / 2.0,
+            cameras[view],
         )
         images.append(
             CpuRenderer(
@@ -106,7 +101,7 @@ def render_targets(
                 near=NEAR_PLANE,
                 filter_variance=FILTER_VARIANCE,
                 qmax=9.0,
-                ).render(hidden, background=(0.0, 0.0, 0.0))
+            ).render(hidden, background=(0.0, 0.0, 0.0))
         )
     return np.stack(images)
 
@@ -129,8 +124,12 @@ class SyntheticScene:
         hidden_opacity_logits = np.array([1.4], dtype=np.float32)
         hidden_colors = np.array([[0.95, 0.55, 0.18]], dtype=np.float32)
         targets = render_targets(
-            hidden_means, hidden_log_scales, hidden_quaternions,
-            hidden_opacity_logits, hidden_colors, cameras,
+            hidden_means,
+            hidden_log_scales,
+            hidden_quaternions,
+            hidden_opacity_logits,
+            hidden_colors,
+            cameras,
         ).reshape(-1, 3)
         return cls(cameras=cameras, targets=targets)
 
@@ -147,9 +146,21 @@ def projected_covariance(
 ):
     quaternion = quaternion / wp.sqrt(wp.dot(quaternion, quaternion) + 1.0e-8)
     qw, qx, qy, qz = quaternion[0], quaternion[1], quaternion[2], quaternion[3]
-    r0 = wp.vec3(1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz), 2.0 * (qx * qz - qw * qy))
-    r1 = wp.vec3(2.0 * (qx * qy - qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qw * qx))
-    r2 = wp.vec3(2.0 * (qx * qz + qw * qy), 2.0 * (qy * qz - qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy))
+    r0 = wp.vec3(
+        1.0 - 2.0 * (qy * qy + qz * qz),
+        2.0 * (qx * qy + qw * qz),
+        2.0 * (qx * qz - qw * qy),
+    )
+    r1 = wp.vec3(
+        2.0 * (qx * qy - qw * qz),
+        1.0 - 2.0 * (qx * qx + qz * qz),
+        2.0 * (qy * qz + qw * qx),
+    )
+    r2 = wp.vec3(
+        2.0 * (qx * qz + qw * qy),
+        2.0 * (qy * qz - qw * qx),
+        1.0 - 2.0 * (qx * qx + qy * qy),
+    )
     c0 = wp.vec3(camera[0, 0], camera[1, 0], camera[2, 0])
     c1 = wp.vec3(camera[0, 1], camera[1, 1], camera[2, 1])
     c2 = wp.vec3(camera[0, 2], camera[1, 2], camera[2, 2])
@@ -159,10 +170,20 @@ def projected_covariance(
     p1 = wp.vec3(wp.dot(j1, c0), wp.dot(j1, c1), wp.dot(j1, c2))
     b0 = wp.vec3(wp.dot(p0, r0), wp.dot(p0, r1), wp.dot(p0, r2))
     b1 = wp.vec3(wp.dot(p1, r0), wp.dot(p1, r1), wp.dot(p1, r2))
-    scales_squared = wp.vec3(wp.exp(2.0 * log_scale[0]), wp.exp(2.0 * log_scale[1]), wp.exp(2.0 * log_scale[2]))
-    a = wp.dot(scales_squared, wp.vec3(b0[0] * b0[0], b0[1] * b0[1], b0[2] * b0[2])) + FILTER_VARIANCE
+    scales_squared = wp.vec3(
+        wp.exp(2.0 * log_scale[0]),
+        wp.exp(2.0 * log_scale[1]),
+        wp.exp(2.0 * log_scale[2]),
+    )
+    a = (
+        wp.dot(scales_squared, wp.vec3(b0[0] * b0[0], b0[1] * b0[1], b0[2] * b0[2]))
+        + FILTER_VARIANCE
+    )
     b = wp.dot(scales_squared, wp.vec3(b0[0] * b1[0], b0[1] * b1[1], b0[2] * b1[2]))
-    c = wp.dot(scales_squared, wp.vec3(b1[0] * b1[0], b1[1] * b1[1], b1[2] * b1[2])) + FILTER_VARIANCE
+    c = (
+        wp.dot(scales_squared, wp.vec3(b1[0] * b1[0], b1[1] * b1[1], b1[2] * b1[2]))
+        + FILTER_VARIANCE
+    )
     return wp.vec3(a, b, c)
 
 
@@ -183,9 +204,17 @@ def alpha_at_pixel(
     z = wp.max(point[2], NEAR_PLANE)
     centre_x = focal * point[0] / z + 0.5 * width
     centre_y = focal * point[1] / z + 0.5 * height
-    covariance = projected_covariance(log_scale, quaternion, camera, point[0], point[1], z, focal)
-    determinant = wp.max(covariance[0] * covariance[2] - covariance[1] * covariance[1], 1.0e-8)
-    conic = wp.vec3(covariance[2] / determinant, -covariance[1] / determinant, covariance[0] / determinant)
+    covariance = projected_covariance(
+        log_scale, quaternion, camera, point[0], point[1], z, focal
+    )
+    determinant = wp.max(
+        covariance[0] * covariance[2] - covariance[1] * covariance[1], 1.0e-8
+    )
+    conic = wp.vec3(
+        covariance[2] / determinant,
+        -covariance[1] / determinant,
+        covariance[0] / determinant,
+    )
     dx, dy = px - centre_x, py - centre_y
     q = conic[0] * dx * dx + 2.0 * conic[1] * dx * dy + conic[2] * dy * dy
     alpha = float(0.0)
@@ -196,18 +225,18 @@ def alpha_at_pixel(
 
 @wp.kernel
 def render_loss(
-    means: wp.array(dtype=wp.vec3),
-    log_scales: wp.array(dtype=wp.vec3),
-    quaternions: wp.array(dtype=wp.vec4),
-    opacity_logits: wp.array(dtype=wp.float32),
-    colors: wp.array(dtype=wp.vec3),
-    cameras: wp.array(dtype=wp.mat44),
-    targets: wp.array(dtype=wp.vec3),
+    means: wp.array[wp.vec3],
+    log_scales: wp.array[wp.vec3],
+    quaternions: wp.array[wp.vec4],
+    opacity_logits: wp.array[wp.float32],
+    colors: wp.array[wp.vec3],
+    cameras: wp.array[wp.mat44],
+    targets: wp.array[wp.vec3],
     width: int,
     height: int,
     focal: float,
-    image: wp.array(dtype=wp.vec3),
-    loss: wp.array(dtype=wp.float32),
+    image: wp.array[wp.vec3],
+    loss: wp.array[wp.float32],
 ):
     thread = wp.tid()
     pixels = width * height
@@ -216,8 +245,16 @@ def render_loss(
     px = float(pixel % width) + 0.5
     py = float(pixel // width) + 0.5
     alpha = alpha_at_pixel(
-        means[0], log_scales[0], quaternions[0], opacity_logits[0],
-        cameras[view], px, py, float(width), float(height), focal,
+        means[0],
+        log_scales[0],
+        quaternions[0],
+        opacity_logits[0],
+        cameras[view],
+        px,
+        py,
+        float(width),
+        float(height),
+        focal,
     )
     rgb = alpha * colors[0]
     image[thread] = rgb
@@ -236,13 +273,17 @@ class SyntheticTrainer:
     def __init__(self, scene: SyntheticScene, seed: int, device):
         self.device = wp.get_device(device)
         rng = np.random.default_rng(seed)
-        self.trainable = TrainableGaussianSet.random_init(count=1, rng=rng, device=self.device)
+        self.trainable = TrainableGaussianSet.random_init(
+            count=1, rng=rng, device=self.device
+        )
         if self.trainable.count != 1:
             raise ValueError("Unit 8's renderer supports exactly one Gaussian.")
         self.cameras = wp.array(scene.cameras, dtype=wp.mat44, device=self.device)
         self.targets = wp.array(scene.targets, dtype=wp.vec3, device=self.device)
         self.image = wp.zeros(VIEWS * WIDTH * HEIGHT, dtype=wp.vec3, device=self.device)
-        self.loss = wp.zeros(1, dtype=wp.float32, device=self.device, requires_grad=True)
+        self.loss = wp.zeros(
+            1, dtype=wp.float32, device=self.device, requires_grad=True
+        )
         self._tape = None
 
     def render_and_compute_loss(self) -> float:
@@ -254,9 +295,16 @@ class SyntheticTrainer:
                 render_loss,
                 dim=VIEWS * WIDTH * HEIGHT,
                 inputs=[
-                    self.trainable.means, self.trainable.log_scales, self.trainable.quaternions,
-                    self.trainable.opacity_logits, self.trainable.colors, self.cameras, self.targets,
-                    WIDTH, HEIGHT, FOCAL_LENGTH,
+                    self.trainable.means,
+                    self.trainable.log_scales,
+                    self.trainable.quaternions,
+                    self.trainable.opacity_logits,
+                    self.trainable.colors,
+                    self.cameras,
+                    self.targets,
+                    WIDTH,
+                    HEIGHT,
+                    FOCAL_LENGTH,
                 ],
                 outputs=[self.image, self.loss],
                 device=self.device,
@@ -273,8 +321,10 @@ class SyntheticTrainer:
 def save_panel(path: Path, targets: np.ndarray, rendered: np.ndarray) -> None:
     top = targets.reshape(VIEWS, HEIGHT, WIDTH, 3)
     bottom = rendered.reshape(VIEWS, HEIGHT, WIDTH, 3)
-    rows = [np.concatenate([top[i] for i in range(VIEWS)], axis=1),
-            np.concatenate([bottom[i] for i in range(VIEWS)], axis=1)]
+    rows = [
+        np.concatenate([top[i] for i in range(VIEWS)], axis=1),
+        np.concatenate([bottom[i] for i in range(VIEWS)], axis=1),
+    ]
     panel = np.concatenate(rows, axis=0)
     Image.fromarray(np.uint8(np.clip(panel, 0.0, 1.0) * 255.0)).save(path)
 
@@ -295,7 +345,11 @@ def train(args: argparse.Namespace) -> None:
         current_loss = trainer.render_and_compute_loss()
         if iteration in snapshots:
             suffix = "" if iteration == args.iterations else f"-{iteration:04d}"
-            save_panel(output.with_name(output.stem + suffix + output.suffix), scene.targets, trainer.image.numpy())
+            save_panel(
+                output.with_name(output.stem + suffix + output.suffix),
+                scene.targets,
+                trainer.image.numpy(),
+            )
         if iteration % args.log_every == 0:
             print(
                 f"{iteration:5d}: loss={current_loss:.6f}, "
@@ -310,7 +364,9 @@ def train(args: argparse.Namespace) -> None:
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("output")
-    parser.add_argument("--device", default="cpu", help="Warp device, such as cpu or cuda:0")
+    parser.add_argument(
+        "--device", default="cpu", help="Warp device, such as cpu or cuda:0"
+    )
     parser.add_argument("--iterations", type=int, default=800)
     parser.add_argument("--log-every", type=int, default=50)
     parser.add_argument("--seed", type=int, default=3)

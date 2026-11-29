@@ -12,16 +12,16 @@ import warp as wp
 
 @wp.kernel(enable_backward=False)
 def _sgd_update(
-    means: wp.array(dtype=wp.vec3),
-    mean_grad: wp.array(dtype=wp.vec3),
-    log_scales: wp.array(dtype=wp.vec3),
-    scale_grad: wp.array(dtype=wp.vec3),
-    quaternions: wp.array(dtype=wp.vec4),
-    quaternion_grad: wp.array(dtype=wp.vec4),
-    opacity_logits: wp.array(dtype=wp.float32),
-    opacity_grad: wp.array(dtype=wp.float32),
-    colors: wp.array(dtype=wp.vec3),
-    color_grad: wp.array(dtype=wp.vec3),
+    means: wp.array[wp.vec3],
+    mean_grad: wp.array[wp.vec3],
+    log_scales: wp.array[wp.vec3],
+    scale_grad: wp.array[wp.vec3],
+    quaternions: wp.array[wp.vec4],
+    quaternion_grad: wp.array[wp.vec4],
+    opacity_logits: wp.array[wp.float32],
+    opacity_grad: wp.array[wp.float32],
+    colors: wp.array[wp.vec3],
+    color_grad: wp.array[wp.vec3],
     position_lr: float,
     scale_lr: float,
     rotation_lr: float,
@@ -65,7 +65,7 @@ class TrainableGaussianSet:
         quaternions: np.ndarray,
         opacity_logits: np.ndarray,
         colors: np.ndarray,
-        device: wp.context.Device,
+        device: wp.Device,
         requires_grad: bool = True,
     ):
         arrays = (means, log_scales, quaternions, opacity_logits, colors)
@@ -77,17 +77,44 @@ class TrainableGaussianSet:
         if means.shape != (count, 3) or log_scales.shape != (count, 3):
             raise ValueError("means and log_scales must have shape (N, 3).")
         if quaternions.shape != (count, 4) or colors.shape != (count, 3):
-            raise ValueError("quaternions must have shape (N, 4), and colors must have shape (N, 3).")
+            raise ValueError(
+                "quaternions must have shape (N, 4), and colors must have shape (N, 3)."
+            )
         if opacity_logits.shape != (count,):
             raise ValueError("opacity_logits must have shape (N,).")
 
         self.count = count
         self.device = device
-        self.means = wp.array(means.astype(np.float32), dtype=wp.vec3, device=device, requires_grad=requires_grad)
-        self.log_scales = wp.array(log_scales.astype(np.float32), dtype=wp.vec3, device=device, requires_grad=requires_grad)
-        self.quaternions = wp.array(quaternions.astype(np.float32), dtype=wp.vec4, device=device, requires_grad=requires_grad)
-        self.opacity_logits = wp.array(opacity_logits.astype(np.float32), dtype=wp.float32, device=device, requires_grad=requires_grad)
-        self.colors = wp.array(colors.astype(np.float32), dtype=wp.vec3, device=device, requires_grad=requires_grad)
+        self.means = wp.array(
+            means.astype(np.float32),
+            dtype=wp.vec3,
+            device=device,
+            requires_grad=requires_grad,
+        )
+        self.log_scales = wp.array(
+            log_scales.astype(np.float32),
+            dtype=wp.vec3,
+            device=device,
+            requires_grad=requires_grad,
+        )
+        self.quaternions = wp.array(
+            quaternions.astype(np.float32),
+            dtype=wp.vec4,
+            device=device,
+            requires_grad=requires_grad,
+        )
+        self.opacity_logits = wp.array(
+            opacity_logits.astype(np.float32),
+            dtype=wp.float32,
+            device=device,
+            requires_grad=requires_grad,
+        )
+        self.colors = wp.array(
+            colors.astype(np.float32),
+            dtype=wp.vec3,
+            device=device,
+            requires_grad=requires_grad,
+        )
 
     @classmethod
     def random_init(
@@ -123,12 +150,21 @@ class TrainableGaussianSet:
             _sgd_update,
             dim=self.count,
             inputs=[
-                self.means, tape.gradients[self.means],
-                self.log_scales, tape.gradients[self.log_scales],
-                self.quaternions, tape.gradients[self.quaternions],
-                self.opacity_logits, tape.gradients[self.opacity_logits],
-                self.colors, tape.gradients[self.colors],
-                position_lr, scale_lr, rotation_lr, opacity_lr, color_lr,
+                self.means,
+                tape.gradients[self.means],
+                self.log_scales,
+                tape.gradients[self.log_scales],
+                self.quaternions,
+                tape.gradients[self.quaternions],
+                self.opacity_logits,
+                tape.gradients[self.opacity_logits],
+                self.colors,
+                tape.gradients[self.colors],
+                position_lr,
+                scale_lr,
+                rotation_lr,
+                opacity_lr,
+                color_lr,
             ],
             device=self.device,
         )

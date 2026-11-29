@@ -96,7 +96,9 @@ class LPIPSMetric:
         def tensor(image):
             image = np.clip(np.asarray(image, dtype=np.float32), 0.0, 1.0)
             # LPIPS expects NCHW in [-1, 1].
-            return self.torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+            return (
+                self.torch.from_numpy(image).permute(2, 0, 1).unsqueeze(0) * 2.0 - 1.0
+            )
 
         with self.torch.inference_mode():
             return float(self.metric(tensor(prediction), tensor(target)).item())
@@ -106,12 +108,15 @@ def resolve_device(arch: str) -> str:
     if arch == "cpu":
         return "cpu"
     if arch == "gpu":
-        if not wp.is_cuda_available():
-            raise RuntimeError(
-                "--arch gpu needs a CUDA-enabled Warp installation. Use --arch cpu, or --arch "
-                "auto to pick whichever is available."
-            )
-        return "cuda:0"
+        if wp.is_device_available("metal:0"):
+            return "metal:0"
+        if wp.is_cuda_available():
+            return "cuda:0"
+
+        raise RuntimeError(
+            "--arch gpu needs a CUDA-enabled Warp installation. Use --arch cpu, or --arch "
+            "auto to pick whichever is available."
+        )
     return "cuda:0" if wp.is_cuda_available() else "cpu"
 
 
@@ -119,14 +124,26 @@ def build_trainer(args, scene, targets, cameras, focal, distance, device):
     """The renderer, with spherical harmonics loaded when they apply. Returns (trainer, using_sh)."""
     capacity = len(scene.means)
     background = (
-        np.ones(3, np.float32) if args.background == "white" else np.zeros(3, np.float32)
+        np.ones(3, np.float32)
+        if args.background == "white"
+        else np.zeros(3, np.float32)
     )
     base = WarpImageTrainer(
-        targets, cameras, focal, distance * 0.35, capacity, capacity, device, 0,
-        init_scene=scene, background=background,
+        targets,
+        cameras,
+        focal,
+        distance * 0.35,
+        capacity,
+        capacity,
+        device,
+        0,
+        init_scene=scene,
+        background=background,
         tile_pair_capacity=args.tile_pair_capacity,
     )
-    sh_path = args.sh_npz if args.sh_npz is not None else args.ply.with_suffix(".sh.npz")
+    sh_path = (
+        args.sh_npz if args.sh_npz is not None else args.ply.with_suffix(".sh.npz")
+    )
     if args.sh_degree == 2 and not sh_path.exists():
         raise FileNotFoundError(
             f"--sh-degree 2 requested, but no spherical-harmonic sidecar at {sh_path}."
@@ -155,7 +172,9 @@ def build_trainer(args, scene, targets, cameras, focal, distance, device):
     # The trainer takes targets and a loss configuration because it is built for training.
     # Evaluation only calls its renderer, so the objective here is irrelevant.
     trainer = SHTrainer(base, cameras, {"feature_rest": 0.0}, targets, {"mode": "mse"})
-    trainer.sh_rest.assign(wp.array(sh_values.reshape(-1, 3), dtype=wp.vec3, device=device))
+    trainer.sh_rest.assign(
+        wp.array(sh_values.reshape(-1, 3), dtype=wp.vec3, device=device)
+    )
     return trainer, True
 
 
@@ -176,12 +195,16 @@ def evaluate(args: argparse.Namespace) -> None:
 
     scene = GaussianSet.from_ply(args.ply)
     background = (
-        np.ones(3, np.float32) if args.background == "white" else np.zeros(3, np.float32)
+        np.ones(3, np.float32)
+        if args.background == "white"
+        else np.zeros(3, np.float32)
     )
     targets, cameras, focal, distance, frame_paths = load_views(
         data, width, height, background, manifest_name=args.manifest
     )
-    trainer, using_sh = build_trainer(args, scene, targets, cameras, focal, distance, device)
+    trainer, using_sh = build_trainer(
+        args, scene, targets, cameras, focal, distance, device
+    )
 
     wanted = list(dict.fromkeys(args.metrics))
     lpips_metric = LPIPSMetric(args.lpips_net) if "lpips" in wanted else None
@@ -222,7 +245,9 @@ def evaluate(args: argparse.Namespace) -> None:
         reported = " ".join(
             f"{label}={row[key]:{fmt}}"
             for label, key, fmt in (
-                ("psnr", "psnr_db", "6.2f"), ("ssim", "ssim", ".5f"), ("lpips", "lpips", ".5f"),
+                ("psnr", "psnr_db", "6.2f"),
+                ("ssim", "ssim", ".5f"),
+                ("lpips", "lpips", ".5f"),
             )
             if key in row
         )
@@ -250,32 +275,50 @@ def main() -> None:
     parser.add_argument("ply", type=Path, help="Trained splats to evaluate.")
     parser.add_argument("data", type=Path, help="Dataset directory, e.g. data/lego.")
     parser.add_argument(
-        "--manifest", default="transforms_test.json",
+        "--manifest",
+        default="transforms_test.json",
         help="Manifest inside the dataset directory. Default: the held-out test split.",
     )
     parser.add_argument(
-        "--metrics", nargs="+", choices=METRICS, default=list(METRICS),
-        metavar="METRIC", help=f"Any of: {', '.join(METRICS)}. Default: all three.",
+        "--metrics",
+        nargs="+",
+        choices=METRICS,
+        default=list(METRICS),
+        metavar="METRIC",
+        help=f"Any of: {', '.join(METRICS)}. Default: all three.",
     )
     parser.add_argument(
-        "--lpips-net", choices=("alex", "vgg", "squeeze"), default="alex",
+        "--lpips-net",
+        choices=("alex", "vgg", "squeeze"),
+        default="alex",
         help="Backbone for LPIPS. Ignored unless lpips is among --metrics.",
     )
     parser.add_argument(
-        "--arch", choices=("auto", "cpu", "gpu"), default="auto",
+        "--arch",
+        choices=("auto", "cpu", "gpu"),
+        default="auto",
         help="auto uses CUDA when Warp reports it, and CPU otherwise.",
     )
     parser.add_argument("--resolution", type=int, default=DEFAULT_RESOLUTION)
-    parser.add_argument("--width", type=int, default=None, help="Overrides --resolution.")
-    parser.add_argument("--height", type=int, default=None, help="Overrides --resolution.")
-    parser.add_argument("--background", choices=("white", "black"), default="white")
     parser.add_argument(
-        "--sh-degree", type=int, choices=(0, 2), default=None,
-        help="0 evaluates the PLY's own colour; 2 requires a spherical-harmonic sidecar. "
-             "Default: use the sidecar when one exists.",
+        "--width", type=int, default=None, help="Overrides --resolution."
     )
     parser.add_argument(
-        "--sh-npz", type=Path, default=None,
+        "--height", type=int, default=None, help="Overrides --resolution."
+    )
+    parser.add_argument("--background", choices=("white", "black"), default="white")
+    parser.add_argument(
+        "--sh-degree",
+        type=int,
+        choices=(0, 2),
+        default=None,
+        help="0 evaluates the PLY's own colour; 2 requires a spherical-harmonic sidecar. "
+        "Default: use the sidecar when one exists.",
+    )
+    parser.add_argument(
+        "--sh-npz",
+        type=Path,
+        default=None,
         help="Sidecar path. Default: the PLY's name with a .sh.npz suffix.",
     )
     parser.add_argument("--tile-pair-capacity", type=int, default=None)

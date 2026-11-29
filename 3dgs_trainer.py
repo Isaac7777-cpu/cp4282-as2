@@ -32,48 +32,38 @@ selection, discrete tile records, densification, pruning, PLY snapshots, and val
 from __future__ import annotations
 
 import argparse
-from copy import deepcopy
 import importlib
 import json
-from time import perf_counter
+from copy import deepcopy
 from pathlib import Path
-import sys
+from time import perf_counter
 
 import numpy as np
-from PIL import Image
 import warp as wp
-from warp.optim import Adam
 import yaml
+from PIL import Image
+from warp.optim import Adam
 
-# Shared data and parameter classes are kept outside the renderer/trainer modules.
-_here = Path(__file__).resolve().parent
-if str(_here) not in sys.path:
-    sys.path.insert(0, str(_here))
-# Shared modules sit beside this file in the assignment repository.
-_shared = _here / "shared"
-if str(_shared) not in sys.path:
-    sys.path.insert(0, str(_shared))
-
-from trainable_gaussian import TrainableGaussianSet
-from gaussian_set import GaussianSet
-from profiling import profile_stage
-from splat_math import (
+from shared.gaussian_set import GaussianSet
+from shared.profiling import profile_stage
+from shared.splat_math import (
     ALPHA_CUTOFF,
     SUPPORT_RADIUS_SQUARED,
     TILE,
     TRANSMITTANCE_CUTOFF,
     quaternion_to_matrix,
 )
+from shared.trainable_gaussian import TrainableGaussianSet
+
 # Bound here as well as imported: the later trainers and the evaluation scripts reach these
 # through this module, and moving them out from under those names would be a change to every
 # caller rather than to where the code lives.
-from training_config import (
+from shared.training_config import (
     DEFAULT_INITIAL_SPLATS,
     DEFAULT_RESOLUTION,
     DEFAULT_SPLATS,
     TrainingConfig,
 )
-
 
 NEAR_PLANE = 0.1
 FILTER_VARIANCE = 0.3
@@ -91,6 +81,23 @@ SCALE_CLAMP_MAX_FRACTION = 1.0 / 3.0
 ADAM_BETA1 = 0.9
 ADAM_BETA2 = 0.999
 ADAM_EPS = 1.0e-8
+
+
+def resolve_device(arch: str) -> str:
+    if arch == "cpu":
+        return "cpu"
+    if arch == "gpu":
+        if wp.is_device_available("metal:0"):
+            return "metal:0"
+        if wp.is_cuda_available():
+            return "cuda:0"
+
+        raise RuntimeError(
+            "--arch gpu needs a CUDA-enabled Warp installation. Use --arch cpu, or --arch "
+            "auto to pick whichever is available."
+        )
+    return "cuda:0" if wp.is_cuda_available() else "cpu"
+
 
 def sigmoid(values: np.ndarray) -> np.ndarray:
     return 1.0 / (1.0 + np.exp(-values))
@@ -154,14 +161,20 @@ def resolve_frame_image(data: Path, frame_path: str) -> Path:
     candidates = []
     if base.suffix:
         candidates.append(base)
-        candidates.extend(base.with_suffix(suffix) for suffix in (".png", ".jpg", ".jpeg"))
+        candidates.extend(
+            base.with_suffix(suffix) for suffix in (".png", ".jpg", ".jpeg")
+        )
     else:
-        candidates.extend(base.with_suffix(suffix) for suffix in (".png", ".jpg", ".jpeg"))
+        candidates.extend(
+            base.with_suffix(suffix) for suffix in (".png", ".jpg", ".jpeg")
+        )
     for candidate in candidates:
         if candidate.exists():
             return candidate
     tried = ", ".join(str(candidate) for candidate in candidates)
-    raise FileNotFoundError(f"Could not find image for frame '{frame_path}'. Tried: {tried}")
+    raise FileNotFoundError(
+        f"Could not find image for frame '{frame_path}'. Tried: {tried}"
+    )
 
 
 def load_views(
@@ -185,14 +198,26 @@ def load_views(
         frames = [frames[int(frame_id)] for frame_id in frame_ids]
     images, cameras, distances, frame_paths = [], [], [], []
     for frame in frames:
-        image = Image.open(resolve_frame_image(data, frame["file_path"])).convert("RGBA")
-        rgba = np.asarray(image.resize((width, height), Image.LANCZOS), np.float32) / 255.0
+        image = Image.open(resolve_frame_image(data, frame["file_path"])).convert(
+            "RGBA"
+        )
+        rgba = (
+            np.asarray(image.resize((width, height), Image.LANCZOS), np.float32) / 255.0
+        )
         alpha = rgba[..., 3:4]
         images.append(rgba[..., :3] * alpha + (1.0 - alpha) * background)
         cameras.append(blender_pose_to_world_to_camera(frame["transform_matrix"]))
-        distances.append(np.linalg.norm(np.asarray(frame["transform_matrix"], np.float32)[:3, 3]))
+        distances.append(
+            np.linalg.norm(np.asarray(frame["transform_matrix"], np.float32)[:3, 3])
+        )
         frame_paths.append(frame["file_path"])
-    return np.stack(images), np.stack(cameras), focal, float(np.mean(distances)), frame_paths
+    return (
+        np.stack(images),
+        np.stack(cameras),
+        focal,
+        float(np.mean(distances)),
+        frame_paths,
+    )
 
 
 def read_manifest(data: Path, manifest_name: str) -> dict:
@@ -221,12 +246,14 @@ def select_diverse_frame_ids(transform_matrices, count: int) -> list:
     manifest order so a run's evaluation set can be read straight out of the log.
     """
     positions = np.asarray(
-        [np.asarray(matrix, np.float64)[:3, 3] for matrix in transform_matrices], np.float64,
+        [np.asarray(matrix, np.float64)[:3, 3] for matrix in transform_matrices],
+        np.float64,
     )
     if len(positions) == 0:
         raise ValueError("The evaluation manifest contains no frames.")
     directions = positions / np.maximum(
-        np.linalg.norm(positions, axis=1, keepdims=True), 1.0e-12,
+        np.linalg.norm(positions, axis=1, keepdims=True),
+        1.0e-12,
     )
     count = max(1, min(count, len(directions)))
     chosen = [0]
@@ -234,12 +261,18 @@ def select_diverse_frame_ids(transform_matrices, count: int) -> list:
     while len(chosen) < count:
         nxt = int(np.argmax(distance))
         chosen.append(nxt)
-        distance = np.minimum(distance, np.sum((directions - directions[nxt]) ** 2, axis=1))
+        distance = np.minimum(
+            distance, np.sum((directions - directions[nxt]) ** 2, axis=1)
+        )
     return sorted(chosen)
 
 
 def load_evaluation_views(
-    data: Path, width: int, height: int, background, reporting: dict,
+    data: Path,
+    width: int,
+    height: int,
+    background,
+    reporting: dict,
     train_manifest_name: str = "transforms_train.json",
 ):
     """Resolve the held-out evaluation views, or `None` when evaluation stays on training views.
@@ -266,7 +299,8 @@ def load_evaluation_views(
     frame_ids = reporting["eval_view_ids"]
     if frame_ids is None:
         frame_ids = select_diverse_frame_ids(
-            [frame["transform_matrix"] for frame in frames], reporting["eval_views"],
+            [frame["transform_matrix"] for frame in frames],
+            reporting["eval_views"],
         )
     else:
         out_of_range = [i for i in frame_ids if i >= len(frames)]
@@ -277,7 +311,12 @@ def load_evaluation_views(
             )
         frame_ids = sorted(frame_ids)
     targets, cameras, _, _, _ = load_views(
-        data, width, height, background, manifest_name=manifest_name, frame_ids=frame_ids,
+        data,
+        width,
+        height,
+        background,
+        manifest_name=manifest_name,
+        frame_ids=frame_ids,
     )
     return targets, cameras, frame_ids
 
@@ -294,7 +333,9 @@ def append_evaluation_views(targets, cameras, held_out):
         return targets, cameras, None
     held_targets, held_cameras, _ = held_out
     eval_view_ids = np.arange(
-        len(targets), len(targets) + len(held_targets), dtype=np.int32,
+        len(targets),
+        len(targets) + len(held_targets),
+        dtype=np.int32,
     )
     return (
         np.concatenate((targets, held_targets)),
@@ -310,7 +351,11 @@ def training_view_eval_ids(targets, reporting: dict) -> np.ndarray:
 
 
 def resolve_evaluation_views(
-    targets, cameras, data: Path, background, reporting: dict,
+    targets,
+    cameras,
+    data: Path,
+    background,
+    reporting: dict,
     train_manifest_name: str = "transforms_train.json",
 ):
     """Build the trainer's view arrays and the fixed-evaluation view ids from one config.
@@ -325,11 +370,23 @@ def resolve_evaluation_views(
     """
     height, width = targets.shape[1], targets.shape[2]
     held_out = load_evaluation_views(
-        data, width, height, background, reporting, train_manifest_name,
+        data,
+        width,
+        height,
+        background,
+        reporting,
+        train_manifest_name,
     )
-    all_targets, all_cameras, eval_view_ids = append_evaluation_views(targets, cameras, held_out)
+    all_targets, all_cameras, eval_view_ids = append_evaluation_views(
+        targets, cameras, held_out
+    )
     if eval_view_ids is None:
-        return all_targets, all_cameras, training_view_eval_ids(targets, reporting), None
+        return (
+            all_targets,
+            all_cameras,
+            training_view_eval_ids(targets, reporting),
+            None,
+        )
     return all_targets, all_cameras, eval_view_ids, held_out[2]
 
 
@@ -355,9 +412,21 @@ def projected_covariance(
 ):
     quaternion = quaternion / wp.sqrt(wp.dot(quaternion, quaternion) + 1.0e-8)
     qw, qx, qy, qz = quaternion[0], quaternion[1], quaternion[2], quaternion[3]
-    r0 = wp.vec3(1.0 - 2.0 * (qy * qy + qz * qz), 2.0 * (qx * qy + qw * qz), 2.0 * (qx * qz - qw * qy))
-    r1 = wp.vec3(2.0 * (qx * qy - qw * qz), 1.0 - 2.0 * (qx * qx + qz * qz), 2.0 * (qy * qz + qw * qx))
-    r2 = wp.vec3(2.0 * (qx * qz + qw * qy), 2.0 * (qy * qz - qw * qx), 1.0 - 2.0 * (qx * qx + qy * qy))
+    r0 = wp.vec3(
+        1.0 - 2.0 * (qy * qy + qz * qz),
+        2.0 * (qx * qy + qw * qz),
+        2.0 * (qx * qz - qw * qy),
+    )
+    r1 = wp.vec3(
+        2.0 * (qx * qy - qw * qz),
+        1.0 - 2.0 * (qx * qx + qz * qz),
+        2.0 * (qy * qz + qw * qx),
+    )
+    r2 = wp.vec3(
+        2.0 * (qx * qz + qw * qy),
+        2.0 * (qy * qz - qw * qx),
+        1.0 - 2.0 * (qx * qx + qy * qy),
+    )
     c0 = wp.vec3(camera[0, 0], camera[1, 0], camera[2, 0])
     c1 = wp.vec3(camera[0, 1], camera[1, 1], camera[2, 1])
     c2 = wp.vec3(camera[0, 2], camera[1, 2], camera[2, 2])
@@ -367,7 +436,11 @@ def projected_covariance(
     p1 = wp.vec3(wp.dot(j1, c0), wp.dot(j1, c1), wp.dot(j1, c2))
     b0 = wp.vec3(wp.dot(p0, r0), wp.dot(p0, r1), wp.dot(p0, r2))
     b1 = wp.vec3(wp.dot(p1, r0), wp.dot(p1, r1), wp.dot(p1, r2))
-    scales_squared = wp.vec3(wp.exp(2.0 * log_scale[0]), wp.exp(2.0 * log_scale[1]), wp.exp(2.0 * log_scale[2]))
+    scales_squared = wp.vec3(
+        wp.exp(2.0 * log_scale[0]),
+        wp.exp(2.0 * log_scale[1]),
+        wp.exp(2.0 * log_scale[2]),
+    )
     b0_squared = wp.vec3(b0[0] * b0[0], b0[1] * b0[1], b0[2] * b0[2])
     b0_b1 = wp.vec3(b0[0] * b1[0], b0[1] * b1[1], b0[2] * b1[2])
     b1_squared = wp.vec3(b1[0] * b1[0], b1[1] * b1[1], b1[2] * b1[2])
@@ -378,7 +451,15 @@ def projected_covariance(
 
 
 @wp.func
-def conic_at_centre(log_scale: wp.vec3, quaternion: wp.vec4, camera: wp.mat44, x: float, y: float, z: float, focal: float):
+def conic_at_centre(
+    log_scale: wp.vec3,
+    quaternion: wp.vec4,
+    camera: wp.mat44,
+    x: float,
+    y: float,
+    z: float,
+    focal: float,
+):
     covariance = projected_covariance(log_scale, quaternion, camera, x, y, z, focal)
     a, b, c = covariance[0], covariance[1], covariance[2]
     determinant = wp.max(a * c - b * b, 1.0e-8)
@@ -478,14 +559,30 @@ def render_forward(
     pixel = thread - batch_view * pixels
     px = float(pixel % width) + 0.5
     py = float(pixel // width) + 0.5
-    record = batch_view * tiles_x * tiles_y + (pixel // width // tile) * tiles_x + (pixel % width // tile)
+    record = (
+        batch_view * tiles_x * tiles_y
+        + (pixel // width // tile) * tiles_x
+        + (pixel % width // tile)
+    )
     rgb = wp.vec3(0.0, 0.0, 0.0)
     transmittance = float(1.0)
     for entry in range(offsets[record], offsets[record + 1]):
         splat = int(pairs[entry] & wp.uint64(0xFFFFFFFF))
-        alpha = alpha_at_pixel(means[splat], log_scales[splat], quaternions[splat],
-                               opacity_logits[splat], cameras[view], px, py,
-                               float(width), float(height), focal, compact_enabled, compact_beta, compact_alpha_min)
+        alpha = alpha_at_pixel(
+            means[splat],
+            log_scales[splat],
+            quaternions[splat],
+            opacity_logits[splat],
+            cameras[view],
+            px,
+            py,
+            float(width),
+            float(height),
+            focal,
+            compact_enabled,
+            compact_beta,
+            compact_alpha_min,
+        )
         if alpha > 0.0:
             colour = colour_at_view(color[splat])
             rgb = rgb + transmittance * alpha * colour
@@ -495,7 +592,9 @@ def render_forward(
     rgb = rgb + transmittance * background
     image[thread] = rgb
     difference = rgb - targets[view * pixels + pixel]
-    wp.atomic_add(loss, 0, wp.dot(difference, difference) / float(3 * pixels * view_count))
+    wp.atomic_add(
+        loss, 0, wp.dot(difference, difference) / float(3 * pixels * view_count)
+    )
 
 
 @wp.kernel(enable_backward=False)
@@ -533,7 +632,11 @@ def render_backward(
     pixel = thread - batch_view * pixels
     px = float(pixel % width) + 0.5
     py = float(pixel // width) + 0.5
-    record = batch_view * tiles_x * tiles_y + (pixel // width // tile) * tiles_x + (pixel % width // tile)
+    record = (
+        batch_view * tiles_x * tiles_y
+        + (pixel // width // tile) * tiles_x
+        + (pixel % width // tile)
+    )
     final_rgb = image[thread]
     pixel_grad = pixel_gradient[thread]
     prefix_rgb = wp.vec3(0.0, 0.0, 0.0)
@@ -548,8 +651,21 @@ def render_backward(
         quaternion = quaternions[splat]
         opacity_logit = opacity_logits[splat]
         camera = cameras[view]
-        alpha = alpha_at_pixel(mean, log_scale, quaternion, opacity_logit, camera,
-                               px, py, float(width), float(height), focal, compact_enabled, compact_beta, compact_alpha_min)
+        alpha = alpha_at_pixel(
+            mean,
+            log_scale,
+            quaternion,
+            opacity_logit,
+            camera,
+            px,
+            py,
+            float(width),
+            float(height),
+            focal,
+            compact_enabled,
+            compact_beta,
+            compact_alpha_min,
+        )
         if alpha > 0.0:
             colour = colour_at_view(color[splat])
             next_transmittance = transmittance * (1.0 - alpha)
@@ -636,8 +752,8 @@ def sparse_mse_pixel_gradient(
     pixel_gradient: wp.array(dtype=wp.vec3),
 ):
     sample = wp.tid()
-    pixel_gradient[sample] = 2.0 * (rendered_rgb[sample] - sample_gt[sample]) / float(
-        3 * num_samples
+    pixel_gradient[sample] = (
+        2.0 * (rendered_rgb[sample] - sample_gt[sample]) / float(3 * num_samples)
     )
 
 
@@ -679,9 +795,19 @@ def render_sparse_forward(
     for entry in range(offsets[record], offsets[record + 1]):
         splat = int(pairs[entry] & wp.uint64(0xFFFFFFFF))
         alpha = alpha_at_pixel(
-            means[splat], log_scales[splat], quaternions[splat], opacity_logits[splat],
-            camera, px, py, float(width), float(height), focal,
-            compact_enabled, compact_beta, compact_alpha_min,
+            means[splat],
+            log_scales[splat],
+            quaternions[splat],
+            opacity_logits[splat],
+            camera,
+            px,
+            py,
+            float(width),
+            float(height),
+            focal,
+            compact_enabled,
+            compact_beta,
+            compact_alpha_min,
         )
         if alpha > 0.0:
             colour = colour_at_view(color[splat])
@@ -743,9 +869,19 @@ def render_sparse_backward(
         quaternion = quaternions[splat]
         opacity_logit = opacity_logits[splat]
         alpha = alpha_at_pixel(
-            mean, log_scale, quaternion, opacity_logit, camera,
-            px, py, float(width), float(height), focal,
-            compact_enabled, compact_beta, compact_alpha_min,
+            mean,
+            log_scale,
+            quaternion,
+            opacity_logit,
+            camera,
+            px,
+            py,
+            float(width),
+            float(height),
+            focal,
+            compact_enabled,
+            compact_beta,
+            compact_alpha_min,
         )
         if alpha > 0.0:
             colour = colour_at_view(color[splat])
@@ -767,7 +903,9 @@ def render_sparse_backward(
 
 
 @wp.kernel
-def pack_vec3_gradient(flat: wp.array(dtype=wp.float32), packed: wp.array(dtype=wp.vec3)):
+def pack_vec3_gradient(
+    flat: wp.array(dtype=wp.float32), packed: wp.array(dtype=wp.vec3)
+):
     i = wp.tid()
     packed[i] = wp.vec3(flat[i * 3], flat[i * 3 + 1], flat[i * 3 + 2])
 
@@ -787,12 +925,19 @@ def adam_quaternion_step(
     # Same update as warp.optim.Adam's own float/vec3 kernels, generalized to four components
     # because Adam does not support wp.vec4 parameters directly.
     i = wp.tid()
-    g = wp.vec4(gradients[i * 4], gradients[i * 4 + 1], gradients[i * 4 + 2], gradients[i * 4 + 3])
+    g = wp.vec4(
+        gradients[i * 4],
+        gradients[i * 4 + 1],
+        gradients[i * 4 + 2],
+        gradients[i * 4 + 3],
+    )
     m[i] = beta1 * m[i] + (1.0 - beta1) * g
     v[i] = beta2 * v[i] + (1.0 - beta2) * wp.cw_mul(g, g)
     mhat = m[i] / (1.0 - wp.pow(beta1, t + 1.0))
     vhat = v[i] / (1.0 - wp.pow(beta2, t + 1.0))
-    sqrt_vhat = wp.vec4(wp.sqrt(vhat[0]), wp.sqrt(vhat[1]), wp.sqrt(vhat[2]), wp.sqrt(vhat[3]))
+    sqrt_vhat = wp.vec4(
+        wp.sqrt(vhat[0]), wp.sqrt(vhat[1]), wp.sqrt(vhat[2]), wp.sqrt(vhat[3])
+    )
     eps_vec4 = wp.vec4(eps, eps, eps, eps)
     q = quaternions[i] - lr * wp.cw_div(mhat, (sqrt_vhat + eps_vec4))
     quaternions[i] = q / wp.sqrt(wp.dot(q, q) + 1.0e-8)
@@ -834,9 +979,13 @@ class SplatOptimizers:
         self.learning_rates = learning_rates
         self.quaternions = trainable.quaternions
 
-        self.mean_optimizer = Adam([trainable.means], lr=learning_rates["position_initial"])
+        self.mean_optimizer = Adam(
+            [trainable.means], lr=learning_rates["position_initial"]
+        )
         self.scale_optimizer = Adam([trainable.log_scales], lr=learning_rates["scale"])
-        self.opacity_optimizer = Adam([trainable.opacity_logits], lr=learning_rates["opacity"])
+        self.opacity_optimizer = Adam(
+            [trainable.opacity_logits], lr=learning_rates["opacity"]
+        )
         self.color_optimizer = Adam([trainable.colors], lr=learning_rates["feature_dc"])
         self.optimizers = (
             self.mean_optimizer,
@@ -850,7 +999,9 @@ class SplatOptimizers:
 
         self.mean_grad_flat = wp.zeros(capacity * 3, dtype=wp.float32, device=device)
         self.scale_grad_flat = wp.zeros(capacity * 3, dtype=wp.float32, device=device)
-        self.quaternion_grad_flat = wp.zeros(capacity * 4, dtype=wp.float32, device=device)
+        self.quaternion_grad_flat = wp.zeros(
+            capacity * 4, dtype=wp.float32, device=device
+        )
         self.opacity_grad = wp.zeros(capacity, dtype=wp.float32, device=device)
         self.color_grad_flat = wp.zeros(capacity * 3, dtype=wp.float32, device=device)
         self.mean_grad = wp.zeros(capacity, dtype=wp.vec3, device=device)
@@ -858,18 +1009,30 @@ class SplatOptimizers:
         self.color_grad = wp.zeros(capacity, dtype=wp.vec3, device=device)
 
     def zero_gradients(self):
-        for gradient in (self.mean_grad_flat, self.scale_grad_flat, self.quaternion_grad_flat,
-                         self.opacity_grad, self.color_grad_flat):
+        for gradient in (
+            self.mean_grad_flat,
+            self.scale_grad_flat,
+            self.quaternion_grad_flat,
+            self.opacity_grad,
+            self.color_grad_flat,
+        ):
             gradient.zero_()
 
     def pack_gradients(self, capacity):
         """Repack the flat per-component gradient buffers `render_backward` writes into
         vec3 arrays, for use as Adam inputs and as the densification statistic."""
-        for flat, packed in ((self.mean_grad_flat, self.mean_grad),
-                             (self.scale_grad_flat, self.scale_grad),
-                             (self.color_grad_flat, self.color_grad)):
-            wp.launch(pack_vec3_gradient, dim=capacity, inputs=[flat], outputs=[packed],
-                      device=self.device)
+        for flat, packed in (
+            (self.mean_grad_flat, self.mean_grad),
+            (self.scale_grad_flat, self.scale_grad),
+            (self.color_grad_flat, self.color_grad),
+        ):
+            wp.launch(
+                pack_vec3_gradient,
+                dim=capacity,
+                inputs=[flat],
+                outputs=[packed],
+                device=self.device,
+            )
 
     def apply(self, position_lr, capacity):
         """Apply one Adam update using the gradients from the current render."""
@@ -881,10 +1044,17 @@ class SplatOptimizers:
         wp.launch(
             adam_quaternion_step,
             dim=capacity,
-            inputs=[self.quaternions, self.quaternion_grad_flat,
-                    self.quaternion_m, self.quaternion_v,
-                    self.learning_rates["rotation"], ADAM_BETA1, ADAM_BETA2,
-                    float(self.quaternion_adam_t), ADAM_EPS],
+            inputs=[
+                self.quaternions,
+                self.quaternion_grad_flat,
+                self.quaternion_m,
+                self.quaternion_v,
+                self.learning_rates["rotation"],
+                ADAM_BETA1,
+                ADAM_BETA2,
+                float(self.quaternion_adam_t),
+                ADAM_EPS,
+            ],
             device=self.device,
         )
         self.quaternion_adam_t += 1
@@ -906,9 +1076,22 @@ class SplatOptimizers:
 class WarpImageTrainer:
     """Warp GPU tiler and differentiable renderer plus a Python training schedule."""
 
-    def __init__(self, targets, cameras, focal, scene_radius, capacity, initial_splats,
-                 device, seed, init_scene=None, background=(1.0, 1.0, 1.0),
-                 learning_rates=None, tile_pair_capacity=None, training_options=None):
+    def __init__(
+        self,
+        targets,
+        cameras,
+        focal,
+        scene_radius,
+        capacity,
+        initial_splats,
+        device,
+        seed,
+        init_scene=None,
+        background=(1.0, 1.0, 1.0),
+        learning_rates=None,
+        tile_pair_capacity=None,
+        training_options=None,
+    ):
         self.focal = float(focal)
         self.height, self.width = targets.shape[1], targets.shape[2]
         self.capacity, self.device = capacity, wp.get_device(device)
@@ -934,7 +1117,9 @@ class WarpImageTrainer:
         # switch between terms during a run; they own that state on their own wrapper object and
         # report it through the same attribute name, which is all the training loop reads.
         self.last_loss_phase = "sparse-mse" if self.sparse_enabled else "mse"
-        self.background = wp.vec3(float(background[0]), float(background[1]), float(background[2]))
+        self.background = wp.vec3(
+            float(background[0]), float(background[1]), float(background[2])
+        )
         self.tiles_x = (self.width + TILE - 1) // TILE
         self.tiles_y = (self.height + TILE - 1) // TILE
         self.tiles_per_view = self.tiles_x * self.tiles_y
@@ -956,26 +1141,46 @@ class WarpImageTrainer:
     def _init_splats(self, capacity, initial_splats, init_scene, targets):
         """Allocate and populate every trainable per-splat parameter array."""
         means = np.zeros((capacity, 3), np.float32)
-        log_scales = np.full((capacity, 3), np.log(self.scene_radius / 80.0), np.float32)
+        log_scales = np.full(
+            (capacity, 3), np.log(self.scene_radius / 80.0), np.float32
+        )
         quaternions = np.tile(np.array([1.0, 0.0, 0.0, 0.0], np.float32), (capacity, 1))
         opacity = np.full(capacity, INACTIVE_LOGIT, np.float32)
         colours = np.zeros((capacity, 3), np.float32)
         count = initial_splats
         if init_scene is not None:
             count = min(len(init_scene.means), capacity)
-            means[:count], log_scales[:count] = init_scene.means[:count], np.log(np.maximum(init_scene.scales[:count], 1e-7))
-            quaternions[:count], colours[:count] = init_scene.rotations[:count], init_scene.colors[:count]
-            opacity[:count] = np.log(np.clip(init_scene.opacities[:count], 1e-5, 1 - 1e-5) / np.clip(1 - init_scene.opacities[:count], 1e-5, 1))
+            means[:count], log_scales[:count] = (
+                init_scene.means[:count],
+                np.log(np.maximum(init_scene.scales[:count], 1e-7)),
+            )
+            quaternions[:count], colours[:count] = (
+                init_scene.rotations[:count],
+                init_scene.colors[:count],
+            )
+            opacity[:count] = np.log(
+                np.clip(init_scene.opacities[:count], 1e-5, 1 - 1e-5)
+                / np.clip(1 - init_scene.opacities[:count], 1e-5, 1)
+            )
         else:
-            means[:count] = self.rng.uniform(-self.scene_radius, self.scene_radius, (count, 3))
+            means[:count] = self.rng.uniform(
+                -self.scene_radius, self.scene_radius, (count, 3)
+            )
             colours[:count] = targets.mean(axis=(0, 1, 2))
             opacity[:count] = -4.0
         self.active = np.zeros(capacity, bool)
         self.active[:count] = True
-        self.active_device = wp.array(self.active.astype(np.int32), dtype=wp.int32, device=self.device)
+        self.active_device = wp.array(
+            self.active.astype(np.int32), dtype=wp.int32, device=self.device
+        )
         self.trainable = TrainableGaussianSet(
-            means, log_scales, quaternions, opacity, colours,
-            self.device, requires_grad=False,
+            means,
+            log_scales,
+            quaternions,
+            opacity,
+            colours,
+            self.device,
+            requires_grad=False,
         )
         self.means = self.trainable.means
         self.log_scales = self.trainable.log_scales
@@ -986,21 +1191,31 @@ class WarpImageTrainer:
     def _init_buffers(self, cameras, targets, capacity):
         """Allocate camera/target uploads, the tile workspace, optimizers, and render buffers."""
         self.cameras = wp.array(cameras, dtype=wp.mat44, device=self.device)
-        self.targets = wp.array(targets.reshape(-1, 3), dtype=wp.vec3, device=self.device)
+        self.targets = wp.array(
+            targets.reshape(-1, 3), dtype=wp.vec3, device=self.device
+        )
         # Ground truth never changes after upload, but `multiview_adc_scores` needs a few views of
         # it on the host at every densify/late-prune event. Keep one host-side copy rather than
         # calling `self.targets.numpy()` there, which pulls the *entire* image set back across PCIe
         # (~700 MB at 100 views of 768x768) to read the handful of views ADC actually scores.
         self.targets_host = np.ascontiguousarray(
-            targets, dtype=np.float32,
+            targets,
+            dtype=np.float32,
         ).reshape(-1, self.height, self.width, 3)
         workspace_module = importlib.import_module("gaussian_first_tile_workspace_gpu")
         self.tiles = workspace_module.GaussianFirstTileWorkspace(
-            capacity, self.max_views_per_batch, self.tiles_x, self.tiles_y,
-            self.tile_pair_capacity, self.device,
+            capacity,
+            self.max_views_per_batch,
+            self.tiles_x,
+            self.tiles_y,
+            self.tile_pair_capacity,
+            self.device,
         )
         self.optimizers = SplatOptimizers(
-            self.trainable, capacity, self.learning_rates, self.device,
+            self.trainable,
+            capacity,
+            self.learning_rates,
+            self.device,
         )
         self.last_pair_count = 0
         self.image = wp.empty(
@@ -1016,28 +1231,50 @@ class WarpImageTrainer:
         self.num_sparse_samples = (
             self.tiles_per_view * self.samples_per_tile if self.sparse_enabled else 0
         )
-        self._sample_rng = np.random.default_rng(self.rng.integers(0, np.iinfo(np.int32).max))
-        self.pixel_gradient = wp.zeros(
-            self.max_views_per_batch * self.width * self.height, dtype=wp.vec3, device=self.device,
+        self._sample_rng = np.random.default_rng(
+            self.rng.integers(0, np.iinfo(np.int32).max)
         )
-        self.sample_xy = wp.zeros(self.num_sparse_samples, dtype=wp.vec2i, device=self.device)
-        self.sample_gt = wp.zeros(self.num_sparse_samples, dtype=wp.vec3, device=self.device)
+        self.pixel_gradient = wp.zeros(
+            self.max_views_per_batch * self.width * self.height,
+            dtype=wp.vec3,
+            device=self.device,
+        )
+        self.sample_xy = wp.zeros(
+            self.num_sparse_samples, dtype=wp.vec2i, device=self.device
+        )
+        self.sample_gt = wp.zeros(
+            self.num_sparse_samples, dtype=wp.vec3, device=self.device
+        )
         self.sparse_rendered_rgb = wp.zeros(
-            self.num_sparse_samples, dtype=wp.vec3, device=self.device,
+            self.num_sparse_samples,
+            dtype=wp.vec3,
+            device=self.device,
         )
         self.sparse_last_contributor = wp.zeros(
-            self.num_sparse_samples, dtype=wp.int32, device=self.device,
+            self.num_sparse_samples,
+            dtype=wp.int32,
+            device=self.device,
         )
         self.sparse_pixel_gradient = wp.zeros(
-            self.num_sparse_samples, dtype=wp.vec3, device=self.device,
+            self.num_sparse_samples,
+            dtype=wp.vec3,
+            device=self.device,
         )
 
     def build_tiles(self, view_ids):
         """Build compact, depth-ordered tile records on the selected Warp device."""
         return self.tiles.build(
-            self.means, self.log_scales, self.quaternions, self.opacity, self.active_device,
-            self.cameras, view_ids, self.width, self.height,
-            self.focal, self.training_options["compact_box"],
+            self.means,
+            self.log_scales,
+            self.quaternions,
+            self.opacity,
+            self.active_device,
+            self.cameras,
+            view_ids,
+            self.width,
+            self.height,
+            self.focal,
+            self.training_options["compact_box"],
         )
 
     def _draw_sparse_samples(self, samples_per_tile=None, rng=None) -> np.ndarray:
@@ -1060,12 +1297,15 @@ class WarpImageTrainer:
         if rng is None:
             rng = self._sample_rng
         tile_index = np.repeat(
-            np.arange(self.tiles_per_view, dtype=np.int32), samples_per_tile,
+            np.arange(self.tiles_per_view, dtype=np.int32),
+            samples_per_tile,
         )
         tile_x = tile_index % self.tiles_x
         tile_y = tile_index // self.tiles_x
         if samples_per_tile == TILE * TILE:
-            raster = np.tile(np.arange(TILE * TILE, dtype=np.int32), self.tiles_per_view)
+            raster = np.tile(
+                np.arange(TILE * TILE, dtype=np.int32), self.tiles_per_view
+            )
             offset_x = raster % TILE
             offset_y = raster // TILE
         else:
@@ -1088,10 +1328,27 @@ class WarpImageTrainer:
         wp.launch(
             render_forward,
             dim=len(view_ids) * self.width * self.height,
-            inputs=[self.means, self.log_scales, self.quaternions, self.opacity, self.color,
-                    self.cameras, self.targets, self.tiles.view_ids, offsets, pairs,
-                    self.width, self.height, self.tiles_x, self.tiles_y,
-                    TILE, self.focal, len(view_ids), self.background] + self.compact_box_args,
+            inputs=[
+                self.means,
+                self.log_scales,
+                self.quaternions,
+                self.opacity,
+                self.color,
+                self.cameras,
+                self.targets,
+                self.tiles.view_ids,
+                offsets,
+                pairs,
+                self.width,
+                self.height,
+                self.tiles_x,
+                self.tiles_y,
+                TILE,
+                self.focal,
+                len(view_ids),
+                self.background,
+            ]
+            + self.compact_box_args,
             outputs=[self.image, self.loss],
             device=self.device,
         )
@@ -1099,25 +1356,54 @@ class WarpImageTrainer:
         wp.launch(
             mse_pixel_gradient,
             dim=len(view_ids) * self.width * self.height,
-            inputs=[self.image, self.targets, self.tiles.view_ids,
-                    self.width, self.height, len(view_ids)],
+            inputs=[
+                self.image,
+                self.targets,
+                self.tiles.view_ids,
+                self.width,
+                self.height,
+                len(view_ids),
+            ],
             outputs=[self.pixel_gradient],
             device=self.device,
         )
         wp.launch(
             render_backward,
             dim=len(view_ids) * self.width * self.height,
-            inputs=[self.means, self.log_scales, self.quaternions, self.opacity, self.color,
-                    self.cameras, self.tiles.view_ids, offsets, pairs,
-                    self.width, self.height, self.tiles_x, self.tiles_y,
-                    TILE, self.focal, self.image, self.pixel_gradient] + self.compact_box_args,
-            outputs=[self.optimizers.mean_grad_flat, self.optimizers.scale_grad_flat,
-                     self.optimizers.quaternion_grad_flat, self.optimizers.opacity_grad,
-                     self.optimizers.color_grad_flat],
+            inputs=[
+                self.means,
+                self.log_scales,
+                self.quaternions,
+                self.opacity,
+                self.color,
+                self.cameras,
+                self.tiles.view_ids,
+                offsets,
+                pairs,
+                self.width,
+                self.height,
+                self.tiles_x,
+                self.tiles_y,
+                TILE,
+                self.focal,
+                self.image,
+                self.pixel_gradient,
+            ]
+            + self.compact_box_args,
+            outputs=[
+                self.optimizers.mean_grad_flat,
+                self.optimizers.scale_grad_flat,
+                self.optimizers.quaternion_grad_flat,
+                self.optimizers.opacity_grad,
+                self.optimizers.color_grad_flat,
+            ],
             device=self.device,
         )
         self.optimizers.pack_gradients(self.capacity)
-        self.last_timings = {"tile": tile_seconds, "device": perf_counter() - device_started}
+        self.last_timings = {
+            "tile": tile_seconds,
+            "device": perf_counter() - device_started,
+        }
         return mse
 
     def sparse_loss_and_gradients(self, view_ids, download_loss=True):
@@ -1141,16 +1427,31 @@ class WarpImageTrainer:
             device=self.device,
         )
         shared_inputs = [
-            self.means, self.log_scales, self.quaternions, self.opacity, self.color,
-            self.cameras, view, self.sample_xy, offsets, pairs, self.samples_per_tile,
-            self.width, self.height, self.focal,
+            self.means,
+            self.log_scales,
+            self.quaternions,
+            self.opacity,
+            self.color,
+            self.cameras,
+            view,
+            self.sample_xy,
+            offsets,
+            pairs,
+            self.samples_per_tile,
+            self.width,
+            self.height,
+            self.focal,
         ]
         wp.launch(
             render_sparse_forward,
             dim=self.num_sparse_samples,
-            inputs=shared_inputs + [
-                self.sample_gt, self.background, self.num_sparse_samples,
-            ] + self.compact_box_args,
+            inputs=shared_inputs
+            + [
+                self.sample_gt,
+                self.background,
+                self.num_sparse_samples,
+            ]
+            + self.compact_box_args,
             outputs=[self.sparse_rendered_rgb, self.sparse_last_contributor, self.loss],
             device=self.device,
         )
@@ -1165,19 +1466,27 @@ class WarpImageTrainer:
         wp.launch(
             render_sparse_backward,
             dim=self.num_sparse_samples,
-            inputs=shared_inputs + [
-                self.sparse_rendered_rgb, self.sparse_last_contributor,
+            inputs=shared_inputs
+            + [
+                self.sparse_rendered_rgb,
+                self.sparse_last_contributor,
                 self.sparse_pixel_gradient,
-            ] + self.compact_box_args,
+            ]
+            + self.compact_box_args,
             outputs=[
-                self.optimizers.mean_grad_flat, self.optimizers.scale_grad_flat,
-                self.optimizers.quaternion_grad_flat, self.optimizers.opacity_grad,
+                self.optimizers.mean_grad_flat,
+                self.optimizers.scale_grad_flat,
+                self.optimizers.quaternion_grad_flat,
+                self.optimizers.opacity_grad,
                 self.optimizers.color_grad_flat,
             ],
             device=self.device,
         )
         self.optimizers.pack_gradients(self.capacity)
-        self.last_timings = {"tile": tile_seconds, "device": perf_counter() - device_started}
+        self.last_timings = {
+            "tile": tile_seconds,
+            "device": perf_counter() - device_started,
+        }
         return mse
 
     def loss_and_gradients(self, view_ids, download_loss=True):
@@ -1205,10 +1514,27 @@ class WarpImageTrainer:
         wp.launch(
             render_forward,
             dim=self.width * self.height,
-            inputs=[self.means, self.log_scales, self.quaternions, self.opacity, self.color,
-                    self.cameras, self.targets, self.tiles.view_ids, offsets, pairs,
-                    self.width, self.height, self.tiles_x, self.tiles_y, TILE, self.focal, 1,
-                    self.background] + self.compact_box_args,
+            inputs=[
+                self.means,
+                self.log_scales,
+                self.quaternions,
+                self.opacity,
+                self.color,
+                self.cameras,
+                self.targets,
+                self.tiles.view_ids,
+                offsets,
+                pairs,
+                self.width,
+                self.height,
+                self.tiles_x,
+                self.tiles_y,
+                TILE,
+                self.focal,
+                1,
+                self.background,
+            ]
+            + self.compact_box_args,
             outputs=[self.image, self.loss],
             device=self.device,
         )
@@ -1235,7 +1561,9 @@ class WarpImageTrainer:
         """Render one view and bring the pixels back, for a snapshot or an ADC error map."""
         self._render_view(view_id)
         return (
-            self.image.numpy()[: self.width * self.height].reshape(self.height, self.width, 3),
+            self.image.numpy()[: self.width * self.height].reshape(
+                self.height, self.width, 3
+            ),
             float(self.loss.numpy()[0]),
         )
 
@@ -1248,7 +1576,11 @@ class WarpImageTrainer:
         reached through `__getattr__` by the SH trainers) so the values come from one place.
         """
         compact = self.training_options["compact_box"]
-        return [int(compact["enabled"]), float(compact["beta"]), float(compact["alpha_min"])]
+        return [
+            int(compact["enabled"]),
+            float(compact["beta"]),
+            float(compact["alpha_min"]),
+        ]
 
     def multiview_adc_scores(self, candidate_indices, view_ids, render_view=None):
         """Reference multi-view ADC scorer for a bounded set of candidate splats.
@@ -1278,7 +1610,9 @@ class WarpImageTrainer:
             support.fill(0.0)
             visible_opacity = opacity > compact["alpha_min"]
             support[visible_opacity] = (
-                compact["beta"] * 2.0 * np.log(opacity[visible_opacity] / compact["alpha_min"])
+                compact["beta"]
+                * 2.0
+                * np.log(opacity[visible_opacity] / compact["alpha_min"])
             )
 
         densify_score = np.zeros(len(candidate_indices), np.float32)
@@ -1288,10 +1622,18 @@ class WarpImageTrainer:
             error = np.mean(np.abs(image - targets[int(view_id)]), axis=2)
             error_min = float(error.min())
             error_range = float(error.max() - error_min)
-            normalized_error = np.zeros_like(error) if error_range < 1.0e-8 else (error - error_min) / error_range
+            normalized_error = (
+                np.zeros_like(error)
+                if error_range < 1.0e-8
+                else (error - error_min) / error_range
+            )
             high_error = normalized_error > adc["loss_threshold"]
-            high_error_integral = high_error.astype(np.int32).cumsum(axis=0).cumsum(axis=1)
-            low_error_integral = (~high_error).astype(np.int32).cumsum(axis=0).cumsum(axis=1)
+            high_error_integral = (
+                high_error.astype(np.int32).cumsum(axis=0).cumsum(axis=1)
+            )
+            low_error_integral = (
+                (~high_error).astype(np.int32).cumsum(axis=0).cumsum(axis=1)
+            )
 
             camera = cameras[int(view_id)]
             homo = np.concatenate((means, np.ones((len(means), 1), np.float32)), axis=1)
@@ -1300,18 +1642,40 @@ class WarpImageTrainer:
             if not np.any(visible):
                 continue
             variance_x, variance_y = projected_covariance_diagonal(
-                scales[visible], quaternions[visible], camera, camera_points[visible, :3],
+                scales[visible],
+                quaternions[visible],
+                camera,
+                camera_points[visible, :3],
                 self.focal,
             )
             centres = np.empty((int(np.count_nonzero(visible)), 2), np.float32)
-            centres[:, 0] = self.focal * camera_points[visible, 0] / camera_points[visible, 2] + 0.5 * self.width
-            centres[:, 1] = self.focal * camera_points[visible, 1] / camera_points[visible, 2] + 0.5 * self.height
+            centres[:, 0] = (
+                self.focal * camera_points[visible, 0] / camera_points[visible, 2]
+                + 0.5 * self.width
+            )
+            centres[:, 1] = (
+                self.focal * camera_points[visible, 1] / camera_points[visible, 2]
+                + 0.5 * self.height
+            )
             radius_scale = np.sqrt(support[visible])
-            min_x = np.floor(centres[:, 0] - radius_scale * np.sqrt(np.maximum(variance_x, 0.0))).astype(np.int32)
-            max_x = np.floor(centres[:, 0] + radius_scale * np.sqrt(np.maximum(variance_x, 0.0))).astype(np.int32)
-            min_y = np.floor(centres[:, 1] - radius_scale * np.sqrt(np.maximum(variance_y, 0.0))).astype(np.int32)
-            max_y = np.floor(centres[:, 1] + radius_scale * np.sqrt(np.maximum(variance_y, 0.0))).astype(np.int32)
-            in_image = (max_x >= 0) & (max_y >= 0) & (min_x < self.width) & (min_y < self.height)
+            min_x = np.floor(
+                centres[:, 0] - radius_scale * np.sqrt(np.maximum(variance_x, 0.0))
+            ).astype(np.int32)
+            max_x = np.floor(
+                centres[:, 0] + radius_scale * np.sqrt(np.maximum(variance_x, 0.0))
+            ).astype(np.int32)
+            min_y = np.floor(
+                centres[:, 1] - radius_scale * np.sqrt(np.maximum(variance_y, 0.0))
+            ).astype(np.int32)
+            max_y = np.floor(
+                centres[:, 1] + radius_scale * np.sqrt(np.maximum(variance_y, 0.0))
+            ).astype(np.int32)
+            in_image = (
+                (max_x >= 0)
+                & (max_y >= 0)
+                & (min_x < self.width)
+                & (min_y < self.height)
+            )
             visible_indices = np.flatnonzero(visible)
             for local, x0, x1, y0, y1 in zip(
                 visible_indices[in_image],
@@ -1369,13 +1733,16 @@ class WarpImageTrainer:
             constrain_parameters,
             dim=self.capacity,
             inputs=[
-                self.log_scales, self.color,
+                self.log_scales,
+                self.color,
                 np.log(self.scene_radius * SCALE_CLAMP_MIN_FRACTION),
                 np.log(self.scene_radius * SCALE_CLAMP_MAX_FRACTION),
             ],
             device=self.device,
         )
-        mean_gradients = self.optimizers.mean_grad.numpy() if download_gradients else None
+        mean_gradients = (
+            self.optimizers.mean_grad.numpy() if download_gradients else None
+        )
         wp.synchronize_device(self.device)
         self.last_timings["device"] += perf_counter() - device_started
         return loss, mean_gradients
@@ -1391,12 +1758,21 @@ class WarpImageTrainer:
         limit = float(np.log(ceiling / (1.0 - ceiling)))
         opacity_logits[self.active] = np.minimum(opacity_logits[self.active], limit)
         self.opacity.assign(
-            wp.array(opacity_logits.astype(np.float32), dtype=wp.float32, device=self.device)
+            wp.array(
+                opacity_logits.astype(np.float32), dtype=wp.float32, device=self.device
+            )
         )
         self.optimizers.reset_opacity()
 
-    def densify_and_prune(self, gradients, fraction, view_ids=None, late_prune=False,
-                          percent_dense=0.01, render_view=None):
+    def densify_and_prune(
+        self,
+        gradients,
+        fraction,
+        view_ids=None,
+        late_prune=False,
+        percent_dense=0.01,
+        render_view=None,
+    ):
         opacity = sigmoid(self.opacity.numpy())
         means, log_scales = self.means.numpy(), self.log_scales.numpy()
         quaternions, opacity_logits = self.quaternions.numpy(), self.opacity.numpy()
@@ -1409,7 +1785,9 @@ class WarpImageTrainer:
             limit = min(len(parents), int(adc["candidate_limit"]))
             scored = np.asarray(parents[:limit], np.int32)
             densify_score, prune_score = self.multiview_adc_scores(
-                scored, view_ids, render_view=render_view,
+                scored,
+                view_ids,
+                render_view=render_view,
             )
             keep_for_densify = densify_score > adc["densify_score_threshold"]
             parents = scored[keep_for_densify].tolist()
@@ -1425,8 +1803,10 @@ class WarpImageTrainer:
         # parents so sources are always active and destinations always inactive -- no overlap.
         parents = [parent for parent in parents if self.active[parent]]
         free = np.flatnonzero(~self.active)
-        children_to_add = 0 if fraction <= 0.0 else min(
-            len(free), max(1, int(self.active.sum() * fraction))
+        children_to_add = (
+            0
+            if fraction <= 0.0
+            else min(len(free), max(1, int(self.active.sum() * fraction)))
         )
         # Split large splats, clone small ones -- the two distinct reference operations. A single
         # rule that always offsets by a fixed distance and always shrinks is wrong for both: the
@@ -1467,15 +1847,20 @@ class WarpImageTrainer:
                 split_children = chosen_children[is_split]
                 split_scales = parent_scales[is_split]
                 unit = quaternions[split_parents] / np.maximum(
-                    np.linalg.norm(quaternions[split_parents], axis=1, keepdims=True), 1.0e-8,
+                    np.linalg.norm(quaternions[split_parents], axis=1, keepdims=True),
+                    1.0e-8,
                 )
                 rotation = quaternion_to_matrix(unit)
                 # Fancy indexing copies, so this keeps the pre-split origin even though the
                 # parent's own mean is overwritten below.
                 origin = means[split_parents]
                 offsets = self.rng.normal(size=(2,) + split_scales.shape) * split_scales
-                means[split_parents] = origin + np.einsum("nij,nj->ni", rotation, offsets[0])
-                means[split_children] = origin + np.einsum("nij,nj->ni", rotation, offsets[1])
+                means[split_parents] = origin + np.einsum(
+                    "nij,nj->ni", rotation, offsets[0]
+                )
+                means[split_children] = origin + np.einsum(
+                    "nij,nj->ni", rotation, offsets[1]
+                )
                 shrunk = log_scales[split_parents] - np.log(1.6)
                 log_scales[split_parents] = shrunk
                 log_scales[split_children] = shrunk
@@ -1487,7 +1872,9 @@ class WarpImageTrainer:
             (self.opacity, opacity_logits, wp.float32),
             (self.color, color, wp.vec3),
         ):
-            array.assign(wp.array(values.astype(np.float32), dtype=dtype, device=self.device))
+            array.assign(
+                wp.array(values.astype(np.float32), dtype=dtype, device=self.device)
+            )
         if children_to_add:
             # Only a densify event needs this. A late-prune-only event passes fraction == 0.0, so
             # it adds no children -- resetting there would wipe Adam's moments for the entire
@@ -1671,8 +2058,10 @@ class ExponentialMovingAverage:
         self.value = None
 
     def update(self, sample: float) -> float:
-        self.value = sample if self.value is None else (
-            self.decay * self.value + (1.0 - self.decay) * sample
+        self.value = (
+            sample
+            if self.value is None
+            else (self.decay * self.value + (1.0 - self.decay) * sample)
         )
         return self.value
 
@@ -1753,11 +2142,19 @@ def main() -> None:
     sparse = config["sparse"]
     reporting = config["reporting"]
     wp.init()
-    device = "cpu" if runtime["arch"] == "cpu" else "cuda:0"
-    if runtime["arch"] == "gpu" and not wp.is_cuda_available():
-        raise RuntimeError("runtime.arch=gpu requires a CUDA-enabled Warp installation.")
+    # device = "cpu" if runtime["arch"] == "cpu" else "cuda:0"
+    device = resolve_device(runtime["arch"])
+    if (
+        runtime["arch"] == "gpu"
+        and not wp.is_cuda_available()
+        and not wp.is_device_available("metal:0")
+    ):
+        raise RuntimeError(
+            "runtime.arch=gpu requires a CUDA-enabled Warp installation."
+        )
     background = (
-        np.ones(3, np.float32) if model["background"] == "white"
+        np.ones(3, np.float32)
+        if model["background"] == "white"
         else np.zeros(3, np.float32)
     )
     targets, cameras, focal, distance, _ = load_views(
@@ -1774,12 +2171,24 @@ def main() -> None:
     # held-out evaluation views appended. The trainer indexes one view-id space, so it gets the
     # combined arrays; `run_training` gets the training-only ones and can therefore never draw a
     # held-out camera to optimise against.
-    all_targets, all_cameras, eval_view_ids, held_out_frame_ids = resolve_evaluation_views(
-        targets, cameras, paths["data"], background, reporting,
+    all_targets, all_cameras, eval_view_ids, held_out_frame_ids = (
+        resolve_evaluation_views(
+            targets,
+            cameras,
+            paths["data"],
+            background,
+            reporting,
+        )
     )
     trainer = WarpImageTrainer(
-        all_targets, all_cameras, focal, scene_radius, model["capacity"],
-        model["initial_splats"], device, runtime["seed"],
+        all_targets,
+        all_cameras,
+        focal,
+        scene_radius,
+        model["capacity"],
+        model["initial_splats"],
+        device,
+        runtime["seed"],
         init_scene=initial,
         background=background,
         learning_rates=rates,
@@ -1794,13 +2203,24 @@ def main() -> None:
     snapshots = Path(f"{output.with_suffix('')}_snapshots")
     snapshots.mkdir(parents=True, exist_ok=True)
     run_training(
-        trainer, config, targets, eval_view_ids, snapshots, output,
+        trainer,
+        config,
+        targets,
+        eval_view_ids,
+        snapshots,
+        output,
         held_out_frame_ids=held_out_frame_ids,
     )
 
 
 def run_training(
-    trainer, config, targets, eval_view_ids, snapshots, output, description=None,
+    trainer,
+    config,
+    targets,
+    eval_view_ids,
+    snapshots,
+    output,
+    description=None,
     held_out_frame_ids=None,
 ) -> None:
     """Run the training loop: logging, snapshots, densification, and the final save.
@@ -1872,14 +2292,17 @@ def run_training(
         f"{0:6d}: fixed_eval_ema={fixed_eval_ema.value:.6f}, "
         f"loss_phase={trainer.last_loss_phase}, "
         + describe_evaluation_views(
-            eval_view_ids, held_out_frame_ids, reporting["eval_manifest"],
+            eval_view_ids,
+            held_out_frame_ids,
+            reporting["eval_manifest"],
         ),
         flush=True,
     )
     rng = np.random.default_rng(runtime["seed"])
     convergence_tracker = ConvergenceTracker(convergence, fixed_eval_ema.value)
     growth_tracker = GrowthPlateauTracker(
-        adaptive["late_prune_growth_window"], adaptive["late_prune_growth_percent"],
+        adaptive["late_prune_growth_window"],
+        adaptive["late_prune_growth_percent"],
     )
     late_prune_armed = False
     reset_window = OpacityResetWindow()
