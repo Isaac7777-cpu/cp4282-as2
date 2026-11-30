@@ -711,7 +711,7 @@ def render_backward(
             ) / wp.max(next_transmittance, 1.0e-8)
             alpha_grad = wp.dot(
                 pixel_grad,  # 3 channels corresponding to RGB
-                transmittance * (color[splat] - remaining_rgb),
+                transmittance * (colour - remaining_rgb),
             )
 
             # Then, use the wp.grad to obtain the gradient of alpha w.r.t to the splat parameters
@@ -885,31 +885,31 @@ def render_sparse_forward(
 
 @wp.kernel(enable_backward=False)
 def render_sparse_backward(
-    means: wp.array(dtype=wp.vec3),
-    log_scales: wp.array(dtype=wp.vec3),
-    quaternions: wp.array(dtype=wp.vec4),
-    opacity_logits: wp.array(dtype=wp.float32),
-    color: wp.array(dtype=wp.vec3),
-    cameras: wp.array(dtype=wp.mat44),
+    means: wp.array[wp.vec3],
+    log_scales: wp.array[wp.vec3],
+    quaternions: wp.array[wp.vec4],
+    opacity_logits: wp.array[wp.float32],
+    color: wp.array[wp.vec3],
+    cameras: wp.array[wp.mat44],
     view: int,
-    sample_xy: wp.array(dtype=wp.vec2i),
-    offsets: wp.array(dtype=wp.int32),
-    pairs: wp.array(dtype=wp.uint64),
+    sample_xy: wp.array[wp.vec2i],
+    offsets: wp.array[wp.int32],
+    pairs: wp.array[wp.uint64],
     samples_per_tile: int,
     width: int,
     height: int,
     focal: float,
-    rendered_rgb: wp.array(dtype=wp.vec3),
-    last_contributor: wp.array(dtype=wp.int32),
-    pixel_gradient: wp.array(dtype=wp.vec3),
+    rendered_rgb: wp.array[wp.vec3],
+    last_contributor: wp.array[wp.int32],
+    pixel_gradient: wp.array[wp.vec3],
     compact_enabled: int,
     compact_beta: float,
     compact_alpha_min: float,
-    mean_grad_flat: wp.array(dtype=wp.float32),
-    scale_grad_flat: wp.array(dtype=wp.float32),
-    quaternion_grad_flat: wp.array(dtype=wp.float32),
-    opacity_grad: wp.array(dtype=wp.float32),
-    color_grad_flat: wp.array(dtype=wp.float32),
+    mean_grad_flat: wp.array[wp.float32],
+    scale_grad_flat: wp.array[wp.float32],
+    quaternion_grad_flat: wp.array[wp.float32],
+    opacity_grad: wp.array[wp.float32],
+    color_grad_flat: wp.array[wp.float32],
 ):
     thread = wp.tid()
     record = thread // samples_per_tile
@@ -947,7 +947,7 @@ def render_sparse_backward(
             colour = colour_at_view(color[splat])
             next_transmittance = transmittance * (1.0 - alpha)
 
-            # TODO: accumulate this splat's share of the gradient, exactly as in
+            # accumulate this splat's share of the gradient, exactly as in
             # `render_backward` above. The compositing algebra is identical; only the addressing
             # differs, because one thread here owns one sampled pixel rather than one dense
             # pixel, and the walk stops at `last_contributor[thread]` -- the entry where the
@@ -957,6 +957,68 @@ def render_sparse_backward(
             # check it: at `sparse.samples_per_tile == TILE * TILE` every pixel in every tile is
             # sampled exactly once, so the sparse loss and every sparse gradient buffer must match
             # the dense ones.
+
+            # First, compute the color gradient
+            color_grad = pixel_grad * transmittance * alpha
+            raw_color = color[splat]
+            for ch in range(3):
+                if 0.0 < raw_color[ch] < 1.0:
+                    wp.atomic_add(color_grad_flat, 3 * splat + ch, color_grad[ch])
+
+            # alpha dependence affect all subsequent splats
+            remaining_rgb = (
+                final_rgb - prefix_rgb - transmittance * alpha * colour
+            ) / wp.max(next_transmittance, 1.0e-8)
+            alpha_grad = wp.dot(
+                pixel_grad,  # 3 channels corresponding to RGB
+                transmittance * (colour - remaining_rgb),
+            )
+
+            # Then, use the wp.grad to obtain the gradient of alpha w.r.t to the splat parameters
+            (
+                dadmu,
+                dadl,
+                dadq,
+                dado,
+                _cam,
+                _px,
+                _py,
+                _width,
+                _height,
+                _focal,
+                _compact_enabled,
+                _compact_beta,
+                _compact_alpha_min,
+            ) = wp.grad(alpha_at_pixel)(
+                mean,
+                log_scale,
+                quaternion,
+                opacity_logit,
+                camera,
+                px,
+                py,
+                float(width),
+                float(height),
+                focal,
+                compact_enabled,
+                compact_beta,
+                compact_alpha_min,
+            )
+
+            # Compute the gradient for the other quantities
+            mean_grad = alpha_grad * dadmu
+            log_scale_grad = alpha_grad * dadl
+            rot_grad = alpha_grad * dadq
+            opac_grad = alpha_grad * dado
+
+            # Store (Add) the gradient for the other quantities
+            for i in range(3):
+                wp.atomic_add(mean_grad_flat, 3 * splat + i, mean_grad[i])
+            for i in range(3):
+                wp.atomic_add(scale_grad_flat, 3 * splat + i, log_scale_grad[i])
+            for i in range(4):
+                wp.atomic_add(quaternion_grad_flat, 4 * splat + i, rot_grad[i])
+            wp.atomic_add(opacity_grad, splat, opac_grad)
 
             prefix_rgb = prefix_rgb + transmittance * alpha * colour
             transmittance = next_transmittance
