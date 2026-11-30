@@ -1,7 +1,7 @@
 """Pedagogical sequential CPU 3D Gaussian Splatting renderer.
 
 Assignment 1 code, included here because the Unit 8 synthetic trainers reuse it. The compositing
-loop in `CpuRenderer.render` is still the Assignment 1 TODO: as shipped it returns a black image.
+loop in `CpuRenderer.render` is still the Assignment 1 as shipped it returns a black image.
 
 That matters beyond this file. `3dgs_1_syn_trainer.py` and `3dgs_k_syn_trainer.py` build their
 synthetic ground truth by calling `render`, so until you paste your own Assignment 1 solution into
