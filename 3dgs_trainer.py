@@ -599,31 +599,31 @@ def render_forward(
 
 @wp.kernel(enable_backward=False)
 def render_backward(
-    means: wp.array(dtype=wp.vec3),
-    log_scales: wp.array(dtype=wp.vec3),
-    quaternions: wp.array(dtype=wp.vec4),
-    opacity_logits: wp.array(dtype=wp.float32),
-    color: wp.array(dtype=wp.vec3),
-    cameras: wp.array(dtype=wp.mat44),
-    view_ids: wp.array(dtype=wp.int32),
-    offsets: wp.array(dtype=wp.int32),
-    pairs: wp.array(dtype=wp.uint64),
+    means: wp.array[wp.vec3],
+    log_scales: wp.array[wp.vec3],
+    quaternions: wp.array[wp.vec4],
+    opacity_logits: wp.array[wp.float32],
+    color: wp.array[wp.vec3],
+    cameras: wp.array[wp.mat44],
+    view_ids: wp.array[wp.int32],
+    offsets: wp.array[wp.int32],
+    pairs: wp.array[wp.uint64],
     width: int,
     height: int,
     tiles_x: int,
     tiles_y: int,
     tile: int,
     focal: float,
-    image: wp.array(dtype=wp.vec3),
-    pixel_gradient: wp.array(dtype=wp.vec3),
+    image: wp.array[wp.vec3],
+    pixel_gradient: wp.array[wp.vec3],
     compact_enabled: int,
     compact_beta: float,
     compact_alpha_min: float,
-    mean_grad_flat: wp.array(dtype=wp.float32),
-    scale_grad_flat: wp.array(dtype=wp.float32),
-    quaternion_grad_flat: wp.array(dtype=wp.float32),
-    opacity_grad: wp.array(dtype=wp.float32),
-    color_grad_flat: wp.array(dtype=wp.float32),
+    mean_grad_flat: wp.array[wp.float32],
+    scale_grad_flat: wp.array[wp.float32],
+    quaternion_grad_flat: wp.array[wp.float32],
+    opacity_grad: wp.array[wp.float32],
+    color_grad_flat: wp.array[wp.float32],
 ):
     thread = wp.tid()
     pixels = width * height
@@ -670,7 +670,7 @@ def render_backward(
             colour = colour_at_view(color[splat])
             next_transmittance = transmittance * (1.0 - alpha)
 
-            # TODO: accumulate this splat's share of the gradient.
+            # accumulate this splat's share of the gradient.
             #
             # The forward pass composited front to back:
             #     image = sum over splats of (transmittance * alpha * colour)
@@ -697,8 +697,68 @@ def render_backward(
             # quaternion_grad_flat, opacity_grad and color_grad_flat -- many pixels touch the
             # same splat concurrently. The flat buffers are component-major: splat i's mean
             # occupies indices 3*i, 3*i+1, 3*i+2, and its quaternion 4*i .. 4*i+3.
-            #
-            # remaining_rgb = (final_rgb - prefix_rgb - transmittance * alpha * colour) / wp.max(next_transmittance, 1.0e-8)
+
+            # First, compute the color gradient
+            color_grad = pixel_grad * transmittance * alpha
+            raw_color = color[splat]
+            for ch in range(3):
+                if 0.0 < raw_color[ch] < 1.0:
+                    wp.atomic_add(color_grad_flat, 3 * splat + ch, color_grad[ch])
+
+            # alpha dependence affect all subsequent splats
+            remaining_rgb = (
+                final_rgb - prefix_rgb - transmittance * alpha * colour
+            ) / wp.max(next_transmittance, 1.0e-8)
+            alpha_grad = wp.dot(
+                pixel_grad,  # 3 channels corresponding to RGB
+                transmittance * (color[splat] - remaining_rgb),
+            )
+
+            # Then, use the wp.grad to obtain the gradient of alpha w.r.t to the splat parameters
+            (
+                dadmu,
+                dadl,
+                dadq,
+                dado,
+                _cam,
+                _px,
+                _py,
+                _width,
+                _height,
+                _focal,
+                _compact_enabled,
+                _compact_beta,
+                _compact_alpha_min,
+            ) = wp.grad(alpha_at_pixel)(
+                mean,
+                log_scale,
+                quaternion,
+                opacity_logit,
+                camera,
+                px,
+                py,
+                float(width),
+                float(height),
+                focal,
+                compact_enabled,
+                compact_beta,
+                compact_alpha_min,
+            )
+
+            # Compute the gradient for the other quantities
+            mean_grad = alpha_grad * dadmu
+            log_scale_grad = alpha_grad * dadl
+            rot_grad = alpha_grad * dadq
+            opac_grad = alpha_grad * dado
+
+            # Store (Add) the gradient for the other quantities
+            for i in range(3):
+                wp.atomic_add(mean_grad_flat, 3 * splat + i, mean_grad[i])
+            for i in range(3):
+                wp.atomic_add(scale_grad_flat, 3 * splat + i, log_scale_grad[i])
+            for i in range(4):
+                wp.atomic_add(quaternion_grad_flat, 4 * splat + i, rot_grad[i])
+            wp.atomic_add(opacity_grad, splat, opac_grad)
 
             prefix_rgb = prefix_rgb + transmittance * alpha * colour
             transmittance = next_transmittance
@@ -708,13 +768,13 @@ def render_backward(
 
 @wp.kernel
 def mse_pixel_gradient(
-    image: wp.array(dtype=wp.vec3),
-    target: wp.array(dtype=wp.vec3),
-    view_ids: wp.array(dtype=wp.int32),
+    image: wp.array[wp.vec3],
+    target: wp.array[wp.vec3],
+    view_ids: wp.array[wp.int32],
     width: int,
     height: int,
     view_count: int,
-    pixel_gradient: wp.array(dtype=wp.vec3),
+    pixel_gradient: wp.array[wp.vec3],
 ):
     """d(MSE)/d(pixel) for the dense path, the counterpart of `sparse_mse_pixel_gradient`.
 
@@ -732,12 +792,12 @@ def mse_pixel_gradient(
 
 @wp.kernel
 def gather_sample_targets(
-    targets: wp.array(dtype=wp.vec3),
-    sample_xy: wp.array(dtype=wp.vec2i),
+    targets: wp.array[wp.vec3],
+    sample_xy: wp.array[wp.vec2i],
     view: int,
     width: int,
     height: int,
-    sample_gt: wp.array(dtype=wp.vec3),
+    sample_gt: wp.array[wp.vec3],
 ):
     sample = wp.tid()
     xy = sample_xy[sample]
@@ -746,10 +806,10 @@ def gather_sample_targets(
 
 @wp.kernel
 def sparse_mse_pixel_gradient(
-    rendered_rgb: wp.array(dtype=wp.vec3),
-    sample_gt: wp.array(dtype=wp.vec3),
+    rendered_rgb: wp.array[wp.vec3],
+    sample_gt: wp.array[wp.vec3],
     num_samples: int,
-    pixel_gradient: wp.array(dtype=wp.vec3),
+    pixel_gradient: wp.array[wp.vec3],
 ):
     sample = wp.tid()
     pixel_gradient[sample] = (
