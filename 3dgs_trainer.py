@@ -35,6 +35,7 @@ import argparse
 import importlib
 import json
 from copy import deepcopy
+from math import log10
 from pathlib import Path
 from time import perf_counter
 
@@ -44,6 +45,7 @@ import yaml
 from PIL import Image
 from warp.optim import Adam
 
+from shared.dssim import DSSIMLossMixin
 from shared.gaussian_set import GaussianSet
 from shared.profiling import profile_stage
 from shared.splat_math import (
@@ -62,7 +64,8 @@ from shared.training_config import (
     DEFAULT_INITIAL_SPLATS,
     DEFAULT_RESOLUTION,
     DEFAULT_SPLATS,
-    TrainingConfig,
+    # TrainingConfig,
+    DSSIMTrainingConfig,
 )
 
 NEAR_PLANE = 0.1
@@ -1220,13 +1223,13 @@ class WarpImageTrainer:
         # Training always uses one randomly selected camera. Evaluation also renders one camera
         # at a time, so every image buffer can have a simple, fixed batch dimension of one.
         self.max_views_per_batch = 1
-        self.learning_rates = deepcopy(TrainingConfig.DEFAULTS["learning_rates"])
+        self.learning_rates = deepcopy(DSSIMTrainingConfig.DEFAULTS["learning_rates"])
         if learning_rates is not None:
             self.learning_rates.update(learning_rates)
         self.training_options = {
-            "compact_box": deepcopy(TrainingConfig.DEFAULTS["compact_box"]),
-            "multiview_adc": deepcopy(TrainingConfig.DEFAULTS["multiview_adc"]),
-            "sparse": deepcopy(TrainingConfig.DEFAULTS["sparse"]),
+            "compact_box": deepcopy(DSSIMTrainingConfig.DEFAULTS["compact_box"]),
+            "multiview_adc": deepcopy(DSSIMTrainingConfig.DEFAULTS["multiview_adc"]),
+            "sparse": deepcopy(DSSIMTrainingConfig.DEFAULTS["sparse"]),
         }
         if training_options is not None:
             for section, values in training_options.items():
@@ -1489,6 +1492,9 @@ class WarpImageTrainer:
             outputs=[self.pixel_gradient],
             device=self.device,
         )
+        loss, _, self.last_loss_phase = self._auxiliary_loss(
+            mse, view_ids, download_loss
+        )
         wp.launch(
             render_backward,
             dim=len(view_ids) * self.width * self.height,
@@ -1526,7 +1532,7 @@ class WarpImageTrainer:
             "tile": tile_seconds,
             "device": perf_counter() - device_started,
         }
-        return mse
+        return loss
 
     def sparse_loss_and_gradients(self, view_ids, download_loss=True):
         if len(view_ids) != 1:
@@ -1619,9 +1625,9 @@ class WarpImageTrainer:
         per-tile sample cannot supply -- but they make that choice on their own wrapper object,
         which drives this one through `dense_loss_and_gradients` directly when it must.
         """
-        if self.sparse_enabled:
-            return self.sparse_loss_and_gradients(view_ids, download_loss)
-        return self.dense_loss_and_gradients(view_ids, download_loss)
+        if self._requires_dense_path():
+            return self.dense_loss_and_gradients(view_ids, download_loss)
+        return self.sparse_loss_and_gradients(view_ids, download_loss)
 
     def _render_view(self, view_id):
         """Forward-render one view into `self.image` and `self.loss`, both left on the device.
@@ -2034,6 +2040,16 @@ class WarpImageTrainer:
             np.clip(self.color.numpy()[active], 0, 1),
         )
 
+    def _auxiliary_loss(self, mse, view_ids, download_loss):
+        return (mse, 0.0, "mse")
+
+    def _requires_dense_path(self):
+        return not self.sparse_enabled
+
+
+class DSSIMTrainer(DSSIMLossMixin, WarpImageTrainer):
+    """Unit 9 renderer with the Unit 10 D-SSIM loss curriculum."""
+
 
 class ConvergenceTracker:
     """Tracks whether the fixed-evaluation loss has plateaued, for early stopping.
@@ -2248,7 +2264,7 @@ def main() -> None:
     parser.add_argument("config", type=Path, help="Path to the training YAML file.")
     args = parser.parse_args()
     try:
-        config = TrainingConfig.load(args.config)
+        config = DSSIMTrainingConfig.load(args.config)
     except (OSError, ValueError, yaml.YAMLError) as error:
         parser.error(str(error))
     print(f"Resolved training configuration ({args.config.expanduser().resolve()}):")
@@ -2263,13 +2279,14 @@ def main() -> None:
     adc = config["multiview_adc"]
     sparse = config["sparse"]
     reporting = config["reporting"]
+    loss_config = config["loss"]
     wp.init()
     # device = "cpu" if runtime["arch"] == "cpu" else "cuda:0"
     device = resolve_device(runtime["arch"])
     if (
         runtime["arch"] == "gpu"
         and not wp.is_cuda_available()
-        and not wp.is_device_available("metal:0")
+        and not wp.is_device_available(wp.get_device("metal:0"))
     ):
         raise RuntimeError(
             "runtime.arch=gpu requires a CUDA-enabled Warp installation."
@@ -2302,7 +2319,7 @@ def main() -> None:
             reporting,
         )
     )
-    trainer = WarpImageTrainer(
+    trainer = DSSIMTrainer(
         all_targets,
         all_cameras,
         focal,
@@ -2311,6 +2328,7 @@ def main() -> None:
         model["initial_splats"],
         device,
         runtime["seed"],
+        loss_config=loss_config,
         init_scene=initial,
         background=background,
         learning_rates=rates,
@@ -2405,10 +2423,23 @@ def run_training(
 
     # Every trainer this loop drives reports which loss term is active from construction onward:
     # a fixed one here, a changing one in the versions that blend terms.
-    fixed_eval_loss = trainer.evaluate(eval_view_ids)
+    use_dssim = config["loss"]["mode"] == "mse_dssim"
+    dssim_psnr_threshold = adaptive["dssim_psnr_threshold"]
+    stage_start_iteration = 0
+    evaluated_dssim = False
+    decay = reporting["loss_ema_decay"]
+
+    if use_dssim:
+        fixed_eval_loss, fixed_eval_mse, _ = trainer.evaluate(eval_view_ids)
+        fixed_eval_mse_ema = ExponentialMovingAverage(decay)
+        fixed_eval_mse_ema.update(fixed_eval_mse)
+        fixed_eval_dssim_ema = ExponentialMovingAverage(decay)
+    else:
+        fixed_eval_loss = trainer.evaluate(eval_view_ids)
+
     fixed_eval_iteration = 0
-    loss_ema = ExponentialMovingAverage(reporting["loss_ema_decay"])
-    fixed_eval_ema = ExponentialMovingAverage(reporting["loss_ema_decay"])
+    loss_ema = ExponentialMovingAverage(decay)
+    fixed_eval_ema = ExponentialMovingAverage(decay)
     fixed_eval_ema.update(fixed_eval_loss)
     print(
         f"{0:6d}: fixed_eval_ema={fixed_eval_ema.value:.6f}, "
@@ -2421,7 +2452,9 @@ def run_training(
         flush=True,
     )
     rng = np.random.default_rng(runtime["seed"])
-    convergence_tracker = ConvergenceTracker(convergence, fixed_eval_ema.value)
+    convergence_tracker = (
+        None if use_dssim else ConvergenceTracker(convergence, fixed_eval_ema.value)
+    )
     growth_tracker = GrowthPlateauTracker(
         adaptive["late_prune_growth_window"],
         adaptive["late_prune_growth_percent"],
@@ -2440,6 +2473,7 @@ def run_training(
     for iteration in range(1, training["iterations"] + 1):
         completed_iteration = iteration
         view_ids = np.asarray([rng.integers(len(targets))], dtype=np.int32)
+        dssim_active = use_dssim and trainer.dssim_stage == 1
         should_densify = bool(
             densification["interval"] and iteration % densification["interval"] == 0
         )
@@ -2484,31 +2518,54 @@ def run_training(
             densification["opacity_reset_interval"]
             and iteration % densification["opacity_reset_interval"] == 0
         ):
-            reset_window.warn_if_unrecovered(iteration)
-            reset_window.open(fixed_eval_ema.value, iteration)
+            if convergence_tracker is not None and evaluated_dssim == dssim_active:
+                reset_window.warn_if_unrecovered(iteration)
+                reset_window.open(fixed_eval_ema.value, iteration)
             trainer.reset_opacity()
-        # A version that skips the loss download on quiet iterations reports None for them.
+
         if loss is not None:
             loss_ema.update(loss)
-        if is_eval_tick or should_snapshot:
-            fixed_eval_loss = trainer.evaluate(eval_view_ids)
+
+        relative_iteration = iteration - stage_start_iteration
+        if is_eval_tick:
+            if use_dssim:
+                fixed_eval_loss, fixed_eval_mse, fixed_eval_dssim = trainer.evaluate(
+                    eval_view_ids
+                )
+                fixed_eval_mse_ema.update(fixed_eval_mse)
+                if dssim_active:
+                    fixed_eval_dssim_ema.update(fixed_eval_dssim)
+            else:
+                fixed_eval_loss = trainer.evaluate(eval_view_ids)
+
+            if evaluated_dssim != dssim_active:
+                fixed_eval_ema = ExponentialMovingAverage(decay)
+                evaluated_dssim = dssim_active
+
             fixed_eval_iteration = iteration
             fixed_eval_ema.update(fixed_eval_loss)
-            # Convergence bookkeeping only advances on a true eval_every tick. A snapshot alone
-            # still needs a fresh fixed_eval to render and log, but it must not change when
-            # training stops -- otherwise snapshot_every silently reshapes the stopping schedule.
-            # An opacity reset's transient is not evidence about convergence; see
-            # OpacityResetWindow.
-            if is_eval_tick and reset_window.accepts(fixed_eval_ema.value, iteration):
+            if convergence_tracker is not None and reset_window.accepts(
+                fixed_eval_ema.value, iteration
+            ):
                 if reset_window.resumed_this_tick:
                     convergence_tracker.rebaseline(fixed_eval_ema.value)
                 else:
-                    convergence_tracker.update(fixed_eval_ema.value, iteration)
+                    convergence_tracker.update(fixed_eval_ema.value, relative_iteration)
+        elif should_snapshot:
+            trainer._render_view(int(eval_view_ids[0]))
         if should_log:
+            dssim_log = ""
+            if dssim_active and fixed_eval_dssim_ema.value is not None:
+                dssim_log = (
+                    f"fixed_eval_mse_ema={fixed_eval_mse_ema.value:.6f}, "
+                    f"fixed_eval_dssim_ema={fixed_eval_dssim_ema.value:.6f}"
+                    f"@{fixed_eval_iteration}, "
+                )
             print(
                 f"{iteration:6d}: ema={loss_ema.value:.6f}, "
                 f"loss_phase={trainer.last_loss_phase}, "
                 f"fixed_eval_ema={fixed_eval_ema.value:.6f}@{fixed_eval_iteration}, "
+                f"{dssim_log}"
                 f"active={trainer.active.sum()}, "
                 f"pairs={trainer.last_pair_count}, "
                 f"lr_xyz={trainer.last_position_learning_rate:.8f}, "
@@ -2521,7 +2578,25 @@ def run_training(
                 snapshot_ply = snapshots / f"out_{iteration:06d}.ply"
                 trainer.gaussian_set().to_ply(snapshot_ply)
                 trainer.save_sidecars(snapshot_ply)
-        if convergence_tracker.should_stop(iteration):
+        if is_eval_tick and use_dssim and not dssim_active:
+            mse = fixed_eval_ema.value
+            psnr = float("inf") if mse == 0.0 else -10.0 * log10(mse)
+            if psnr >= dssim_psnr_threshold:
+                print(
+                    f"{iteration:6d}: fixed_eval MSE EMA={mse:.6f} "
+                    f"({psnr:.2f} dB); advancing from mse to dssim.",
+                    flush=True,
+                )
+                trainer.advance_dssim_stage()
+                stage_start_iteration = iteration
+                convergence_tracker = ConvergenceTracker(convergence, float("inf"))
+                loss_ema = ExponentialMovingAverage(decay)
+                reset_window = OpacityResetWindow()
+        elif (
+            is_eval_tick
+            and convergence_tracker is not None
+            and convergence_tracker.should_stop(relative_iteration)
+        ):
             print(
                 f"Stopping at iteration {iteration}: the fixed_eval EMA has not improved by "
                 f"at least {convergence['min_delta']:.3g} for {convergence_tracker.stale_count} "

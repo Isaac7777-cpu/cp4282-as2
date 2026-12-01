@@ -27,8 +27,19 @@ model:
   background: black
 
 training:
-  iterations: 3000
+  iterations: 4000
 
 densification:
   interval: 100
   fraction: 0.2
+
+loss:
+  mode: mse_dssim
+  dssim_weight: 0.2
+  dssim_window: 11
+
+adaptive:
+  dssim_psnr_threshold: 25.0
+
+reporting:
+  loss_ema_decay: 0.75

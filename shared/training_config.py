@@ -12,6 +12,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 from pathlib import Path
+from typing import Any, ClassVar
 
 import yaml
 
@@ -30,7 +31,7 @@ class TrainingConfig:
     display are all methods here rather than free functions passing a dict back and forth.
     """
 
-    DEFAULTS = {
+    DEFAULTS: ClassVar[dict[str, Any]] = {
         "paths": {
             "data": "data/lego",
             "output": "warp-training.png",
@@ -362,3 +363,50 @@ class TrainingConfig:
         for key, value in result["paths"].items():
             result["paths"][key] = None if value is None else str(value)
         return result
+
+
+class DSSIMTrainingConfig(TrainingConfig):
+    DEFAULTS: ClassVar[dict[str, Any]] = deepcopy(
+        {
+            **TrainingConfig.DEFAULTS,
+            "loss": {
+                "mode": "mse",
+                "dssim_weight": 0.2,
+                "dssim_window": 11,
+            },
+            "adaptive": {
+                **TrainingConfig.DEFAULTS["adaptive"],
+                "dssim_psnr_threshold": 25.0,
+            },
+        }
+    )
+
+    def validate(self) -> None:
+        super().validate()
+
+        loss = self["loss"]
+        if loss["mode"] not in ("mse", "mse_dssim"):
+            raise ValueError("loss.mode must be 'mse' or 'mse_dssim'.")
+
+        weight = loss["dssim_weight"]
+        if (
+            isinstance(weight, bool)
+            or not isinstance(weight, (int, float))
+            or not 0.0 <= weight <= 1.0
+        ):
+            raise ValueError("loss.dssim_weight must be a number in [0, 1].")
+
+        window = loss["dssim_window"]
+        if (
+            isinstance(window, bool)
+            or not isinstance(window, int)
+            or not 1 <= window <= 31
+            or window % 2 == 0
+        ):
+            raise ValueError("loss.dssim_window must be an odd integer from 1 to 31.")
+
+        threshold = self["adaptive"]["dssim_psnr_threshold"]
+        if isinstance(threshold, bool) or not isinstance(threshold, (int, float)):
+            raise TypeError(
+                "adaptive.dssim_psnr_threshold must be a finite number in dB."
+            )
